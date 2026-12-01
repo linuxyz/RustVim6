@@ -28,23 +28,39 @@
 //! Known deviations from Vim (see also docs/compat_deviations.md):
 //! look-behind '\@<=' / '\@<!' and atomic '\@>' are accepted but treated as
 //! zero-width no-ops, '\z1'..'\z9' extmatches are no-ops, '~' is a literal,
-//! the '\%l' / '\%c' / '\%V' position atoms are not implemented, repeat
-//! counts are capped at 1000, and inside a collection '\d' etc. are class
-//! shorthands unless digits follow (where Vim reads a character code).
+//! the '\%l' / '\%c' / '\%V' position atoms are not implemented, a repeat
+//! minimum above 1000 never matches, a finite maximum above 1000 is capped
+//! at 1000, only the first 64 capturing groups are recorded, and inside a
+//! collection '\d' etc. are class shorthands unless digits follow (where Vim
+//! reads a character code).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
-/// Maximum number of copies expanded for a repeat count.
+/// Largest repeat count the matcher will run. A minimum above this never
+/// matches; a finite maximum above this is capped here. Repeats are counted
+/// loops, not unrolled copies, so nesting cannot blow up the program.
 const MAX_REPEAT: u32 = 1000;
 /// Maximum group nesting depth (guards the recursive-descent parser).
 const MAX_NEST: usize = 128;
+/// Capturing groups past this are still matched, but they are not recorded
+/// and do not enlarge the backtracking state.
+const MAX_GROUPS: usize = 64;
 /// Base and per-character step budgets for one search.
 const START_BUDGET: u64 = 100_000;
 const BUDGET_PER_CHAR: u64 = 20;
 const MAX_BUDGET: u64 = 2_000_000;
-/// Hard cap on live backtracking threads so a pathological pattern cannot
-/// exhaust memory even within the step budget.
-const MAX_THREADS: usize = 500_000;
+/// Heap budget for saved backtracking states. Crossing it fails the whole
+/// search. It is large enough for a long `a*` or `.*` on a line with no
+/// captures, and small enough that a star plus a full capture vector cannot
+/// grow to gigabytes. Alternatives are never discarded to stay under it.
+const MAX_STACK_BYTES: usize = 32 * 1024 * 1024;
+/// How many compiled patterns to reuse. Syntax highlighting and `:s` search
+/// the same pattern once per line.
+const CACHE_CAP: usize = 48;
+/// Patterns longer than this are compiled every time, so a huge pattern
+/// cannot pin itself in the cache.
+const CACHE_MAX_PATTERN: usize = 4 * 1024;
 
 // ---------------------------------------------------------------- magic levels
 
@@ -104,6 +120,19 @@ enum Inst {
         slot: usize,
         back: usize,
     },
+    /// Set an aux slot to zero. The counter of a counted repeat.
+    Reset(usize),
+    /// Add one to an aux slot, saturating at the top of `usize`.
+    Inc(usize),
+    /// Jump to `then_pc` when `aux[slot] < limit`, otherwise to `else_pc`.
+    IfLt {
+        slot: usize,
+        limit: u32,
+        then_pc: usize,
+        else_pc: usize,
+    },
+    /// This alternative cannot match.
+    Fail,
     Accept,
 }
 
@@ -510,7 +539,7 @@ impl Parser {
             return Node::Noop;
         }
         self.depth += 1;
-        let cap = if capturing {
+        let cap = if capturing && self.ngroups < MAX_GROUPS {
             let idx = self.ngroups;
             self.ngroups += 1;
             Some(idx)
@@ -672,17 +701,28 @@ impl Parser {
             return None;
         };
         self.pos += close_len;
-        let lo: u32 = min.parse().unwrap_or(0);
+        // An empty minimum means zero. A number that does not fit, or that
+        // asks for more than MAX_REPEAT copies, is unsatisfiable: folding it
+        // to zero would make `a\{99999999999}` match the empty string.
+        let lo = if min.is_empty() {
+            0
+        } else {
+            bound_from_digits(&min, false)
+        };
         let hi = if !has_comma {
             // A bare \{-} repeats zero or more times, \{-n} exactly n.
             if min.is_empty() { u32::MAX } else { lo }
         } else if max.is_empty() {
             u32::MAX
         } else {
-            max.parse().unwrap_or(lo)
+            // A maximum above the cap is truncated, which is the documented
+            // limit. A maximum that does not parse is the same case.
+            bound_from_digits(&max, true)
         };
-        // A reversed range is swapped, like read_limits() does.
-        if greedy && lo > hi {
+        // A reversed range is swapped, like read_limits() does, for both
+        // greedy and non-greedy forms. An unsatisfiable minimum is not
+        // swapped into a range the engine would actually run.
+        if hi != u32::MAX && lo > hi && lo <= MAX_REPEAT {
             Some((hi, lo, greedy))
         } else {
             Some((lo, hi, greedy))
@@ -1066,6 +1106,22 @@ impl Parser {
     }
 }
 
+/// Parse a brace bound. `cap_as_limit` truncates a too-large maximum to
+/// [`MAX_REPEAT`]; otherwise a too-large minimum becomes `MAX_REPEAT + 1`,
+/// which the compiler rejects.
+fn bound_from_digits(src: &str, cap_as_limit: bool) -> u32 {
+    let above = if cap_as_limit {
+        MAX_REPEAT
+    } else {
+        MAX_REPEAT + 1
+    };
+    match src.parse::<u64>() {
+        Ok(n) if n > u64::from(MAX_REPEAT) => above,
+        Ok(n) => u32::try_from(n).unwrap_or(above),
+        Err(_) => above,
+    }
+}
+
 fn repeat(node: Node, lo: u32, hi: u32, greedy: bool) -> Node {
     Node::Repeat {
         node: Box::new(node),
@@ -1171,64 +1227,118 @@ fn compile_repeat(
     prog: &mut Vec<Inst>,
     ctx: &mut Ctx,
 ) {
-    let lo = lo.min(MAX_REPEAT);
-    for _ in 0..lo {
-        compile_node(node, prog, ctx);
+    // A minimum the engine refuses to run cannot match anything. Capping it
+    // and matching a shorter text would accept strings the pattern rejects.
+    if lo > MAX_REPEAT {
+        prog.push(Inst::Fail);
+        return;
     }
-    if hi == u32::MAX {
-        compile_star(node, greedy, prog, ctx);
+    let hi_limit = if hi == u32::MAX {
+        None
     } else {
-        let hi = hi.min(lo.saturating_add(MAX_REPEAT));
-        for _ in lo..hi {
-            let split_at = prog.len();
-            prog.push(Inst::Split(0, 0));
-            let body_at = prog.len();
-            compile_node(node, prog, ctx);
-            let after = prog.len();
-            prog[split_at] = if greedy {
-                Inst::Split(body_at, after)
-            } else {
-                Inst::Split(after, body_at)
-            };
+        let capped = hi.min(MAX_REPEAT);
+        if lo > capped {
+            prog.push(Inst::Fail);
+            return;
         }
-    }
-}
+        Some(capped)
+    };
 
-/// Compile an unbounded repetition.  A body that can match the empty string
-/// needs a progress guard so the backtracker cannot loop forever.
-fn compile_star(node: &Node, greedy: bool, prog: &mut Vec<Inst>, ctx: &mut Ctx) {
-    if !nullable(node) {
-        let split_at = prog.len();
-        prog.push(Inst::Split(0, 0));
-        let body_at = prog.len();
-        compile_node(node, prog, ctx);
-        prog.push(Inst::Jmp(split_at));
-        let end = prog.len();
-        prog[split_at] = if greedy {
-            Inst::Split(body_at, end)
-        } else {
-            Inst::Split(end, body_at)
-        };
-    } else {
+    let count = ctx.aux_len;
+    ctx.aux_len += 1;
+    // Unbounded repeats of a body that can match empty need a progress
+    // guard. A finite maximum already bounds the loop.
+    let guard = if hi_limit.is_none() && nullable(node) {
         let slot = ctx.aux_len;
         ctx.aux_len += 1;
-        let mark_at = prog.len();
-        prog.push(Inst::Mark(slot));
-        let split_at = prog.len();
-        prog.push(Inst::Split(0, 0));
-        let body_at = prog.len();
-        compile_node(node, prog, ctx);
-        prog.push(Inst::Progress {
-            slot,
-            back: mark_at,
+        Some(slot)
+    } else {
+        None
+    };
+
+    prog.push(Inst::Reset(count));
+    let loop_at = prog.len();
+
+    let hi_at = hi_limit.map(|limit| {
+        let at = prog.len();
+        prog.push(Inst::IfLt {
+            slot: count,
+            limit,
+            then_pc: 0,
+            else_pc: 0,
         });
-        let end = prog.len();
-        prog[split_at] = if greedy {
-            Inst::Split(body_at, end)
-        } else {
-            Inst::Split(end, body_at)
+        (at, limit)
+    });
+
+    let lo_at = prog.len();
+    prog.push(Inst::IfLt {
+        slot: count,
+        limit: lo,
+        then_pc: 0,
+        else_pc: 0,
+    });
+    let split_at = prog.len();
+    prog.push(Inst::Split(0, 0));
+    let body_at = prog.len();
+    if let Some(slot) = guard {
+        prog.push(Inst::Mark(slot));
+    }
+    compile_node(node, prog, ctx);
+
+    let after = if let Some(slot) = guard {
+        // Progress jumps to the advancing path when the body consumed input.
+        // An empty iteration still counts, but once the minimum is met it
+        // leaves the loop so a nullable body cannot spin.
+        let progress_at = prog.len();
+        prog.push(Inst::Progress { slot, back: 0 });
+        prog.push(Inst::Inc(count));
+        let stall_at = prog.len();
+        prog.push(Inst::IfLt {
+            slot: count,
+            limit: lo,
+            then_pc: loop_at,
+            else_pc: 0,
+        });
+        let advanced = prog.len();
+        prog[progress_at] = Inst::Progress {
+            slot,
+            back: advanced,
+        };
+        prog.push(Inst::Inc(count));
+        prog.push(Inst::Jmp(loop_at));
+        let after = prog.len();
+        prog[stall_at] = Inst::IfLt {
+            slot: count,
+            limit: lo,
+            then_pc: loop_at,
+            else_pc: after,
+        };
+        after
+    } else {
+        prog.push(Inst::Inc(count));
+        prog.push(Inst::Jmp(loop_at));
+        prog.len()
+    };
+
+    if let Some((at, limit)) = hi_at {
+        prog[at] = Inst::IfLt {
+            slot: count,
+            limit,
+            then_pc: at + 1,
+            else_pc: after,
         };
     }
+    prog[lo_at] = Inst::IfLt {
+        slot: count,
+        limit: lo,
+        then_pc: body_at,
+        else_pc: split_at,
+    };
+    prog[split_at] = if greedy {
+        Inst::Split(body_at, after)
+    } else {
+        Inst::Split(after, body_at)
+    };
 }
 
 fn nullable(node: &Node) -> bool {
@@ -1275,6 +1385,22 @@ struct Matcher<'a> {
     ci: bool,
     multiline: bool,
     budget: Cell<u64>,
+    /// Set when the backtracking stack would pass [`MAX_STACK_BYTES`].
+    /// The rest of the search stops instead of continuing without a branch.
+    give_up: Cell<bool>,
+}
+
+/// Bytes one saved alternative occupies: the program counter, the state
+/// header, and the capture and aux elements stored on the heap.
+fn stacked_frame_bytes(caps_len: usize, aux_len: usize) -> usize {
+    std::mem::size_of::<usize>()
+        + std::mem::size_of::<State>()
+        + caps_len * std::mem::size_of::<Option<usize>>()
+        + aux_len * std::mem::size_of::<usize>()
+}
+
+fn frame_bytes(st: &State) -> usize {
+    stacked_frame_bytes(st.caps.len(), st.aux.len())
 }
 
 impl Matcher<'_> {
@@ -1285,7 +1411,25 @@ impl Matcher<'_> {
         if !self.ci {
             return false;
         }
+        if a.is_ascii() && b.is_ascii() {
+            return a.eq_ignore_ascii_case(&b);
+        }
         a.to_lowercase().eq(b.to_lowercase())
+    }
+
+    /// True when `start` can begin a match, based on the first instruction.
+    /// Only instructions that must consume a character are filtered; anchors
+    /// and counted repeats fall through to the full matcher.
+    fn start_can_match(&self, first: Option<&Inst>, start: usize) -> bool {
+        match first {
+            Some(Inst::Char(c)) => start < self.text.len() && self.char_eq(self.text[start], *c),
+            Some(Inst::Any) => start < self.text.len() && self.text[start] != '\n',
+            Some(Inst::AnyNl) => start < self.text.len(),
+            Some(Inst::Class(class)) => {
+                start < self.text.len() && self.class_hit(class, self.text[start])
+            }
+            _ => true,
+        }
     }
 
     fn class_hit(&self, class: &Class, c: char) -> bool {
@@ -1309,13 +1453,27 @@ impl Matcher<'_> {
 
     fn exec(&self, prog: &[Inst], mut st: State) -> Option<State> {
         let mut stack: Vec<(usize, State)> = Vec::new();
+        let mut stack_bytes = 0usize;
         let mut pc = 0usize;
         loop {
+            if self.give_up.get() {
+                return None;
+            }
             let budget = self.budget.get();
             if budget == 0 {
                 return None;
             }
             self.budget.set(budget - 1);
+            if pc >= prog.len() {
+                match stack.pop() {
+                    Some((p, s)) => {
+                        pc = p;
+                        st = s;
+                        continue;
+                    }
+                    None => return None,
+                }
+            }
             let mut next = pc + 1;
             let mut failed = false;
             match &prog[pc] {
@@ -1381,17 +1539,24 @@ impl Matcher<'_> {
                     let after_ok = st.pos >= self.text.len() || !is_word_char(self.text[st.pos]);
                     failed = !(before_ok && after_ok);
                 }
-                Inst::Save(slot) => {
-                    st.caps[*slot] = Some(st.pos);
-                }
+                Inst::Save(slot) => match st.caps.get_mut(*slot) {
+                    Some(cell) => *cell = Some(st.pos),
+                    None => failed = true,
+                },
                 Inst::Zs => st.zs = st.pos,
                 Inst::Ze => st.ze = Some(st.pos),
                 Inst::Split(a, b) => {
-                    // Prune alternatives once the backtracking stack is
-                    // enormous; the step budget normally stops us first.
-                    if stack.len() < MAX_THREADS {
-                        stack.push((*b, st.clone()));
+                    // Keep the alternative. Dropping it would hide the choice
+                    // a long `a*` needs in order to give a character back.
+                    // If saving it would pass the byte budget, fail the whole
+                    // search instead of continuing with a hole in the stack.
+                    let bytes = frame_bytes(&st);
+                    if stack_bytes.saturating_add(bytes) > MAX_STACK_BYTES {
+                        self.give_up.set(true);
+                        return None;
                     }
+                    stack_bytes += bytes;
+                    stack.push((*b, st.clone()));
                     next = *a;
                 }
                 Inst::Jmp(target) => next = *target,
@@ -1402,56 +1567,91 @@ impl Matcher<'_> {
                     // participate as the empty string (checked against the
                     // backtracking and the NFA engines of Vim 9.9).
                     if let (Some(from), Some(to)) = (open, close) {
-                        let len = to - from;
-                        if st.pos + len <= self.text.len() {
-                            let target = &self.text[st.pos..st.pos + len];
-                            let source = &self.text[from..to];
-                            let same = target
-                                .iter()
-                                .zip(source.iter())
-                                .all(|(a, b)| self.char_eq(*a, *b));
+                        if to < from {
+                            failed = true;
+                        } else {
+                            let len = to - from;
+                            let same = match (
+                                self.text.get(from..to),
+                                self.text.get(st.pos..st.pos.saturating_add(len)),
+                            ) {
+                                (Some(source), Some(target)) if target.len() == len => source
+                                    .iter()
+                                    .zip(target.iter())
+                                    .all(|(a, b)| self.char_eq(*a, *b)),
+                                _ => false,
+                            };
                             if same {
                                 st.pos += len;
                             } else {
                                 failed = true;
                             }
-                        } else {
-                            failed = true;
                         }
                     }
                 }
                 Inst::Look {
                     positive,
                     prog: sub,
-                } => {
-                    let sub_state = State {
-                        pos: st.pos,
-                        caps: st.caps.clone(),
-                        zs: st.zs,
-                        ze: st.ze,
-                        aux: st.aux.clone(),
-                    };
-                    let hit = self.exec(&self.progs[*sub], sub_state);
-                    if *positive {
-                        match hit {
-                            Some(sub_state) => st.caps = sub_state.caps,
-                            None => failed = true,
+                } => match self.progs.get(*sub) {
+                    None => failed = true,
+                    Some(subprog) => {
+                        let sub_state = State {
+                            pos: st.pos,
+                            caps: st.caps.clone(),
+                            zs: st.zs,
+                            ze: st.ze,
+                            aux: st.aux.clone(),
+                        };
+                        let hit = self.exec(subprog, sub_state);
+                        if *positive {
+                            match hit {
+                                Some(sub_state) => st.caps = sub_state.caps,
+                                None => failed = true,
+                            }
+                        } else if hit.is_some() {
+                            failed = true;
                         }
-                    } else if hit.is_some() {
-                        failed = true;
                     }
-                }
-                Inst::Mark(slot) => st.aux[*slot] = st.pos,
-                Inst::Progress { slot, back } => {
-                    if st.aux[*slot] != st.pos {
-                        next = *back;
+                },
+                Inst::Mark(slot) => match st.aux.get_mut(*slot) {
+                    Some(cell) => *cell = st.pos,
+                    None => failed = true,
+                },
+                Inst::Progress { slot, back } => match st.aux.get(*slot) {
+                    Some(marked) if *marked != st.pos => next = *back,
+                    Some(_) => {}
+                    None => failed = true,
+                },
+                Inst::Reset(slot) => match st.aux.get_mut(*slot) {
+                    Some(cell) => *cell = 0,
+                    None => failed = true,
+                },
+                Inst::Inc(slot) => match st.aux.get_mut(*slot) {
+                    Some(cell) => *cell = cell.saturating_add(1),
+                    None => failed = true,
+                },
+                Inst::IfLt {
+                    slot,
+                    limit,
+                    then_pc,
+                    else_pc,
+                } => match st.aux.get(*slot) {
+                    Some(value) => {
+                        next = if *value < *limit as usize {
+                            *then_pc
+                        } else {
+                            *else_pc
+                        };
                     }
-                }
+                    None => failed = true,
+                },
+                Inst::Fail => failed = true,
                 Inst::Accept => return Some(st),
             }
             if failed {
                 match stack.pop() {
                     Some((p, s)) => {
+                        stack_bytes = stack_bytes.saturating_sub(frame_bytes(&s));
                         pc = p;
                         st = s;
                     }
@@ -1464,7 +1664,14 @@ impl Matcher<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPILE_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
 fn compile_pattern(pattern: &str, ignore_case: bool) -> Regex {
+    #[cfg(test)]
+    COMPILE_COUNT.with(|count| count.set(count.get() + 1));
     let mut parser = Parser::new(pattern);
     let branches = parser.parse_alt();
     let mut ctx = Ctx {
@@ -1490,6 +1697,23 @@ fn compile_pattern(pattern: &str, ignore_case: bool) -> Regex {
     }
 }
 
+/// Mandatory characters at the front of a program. A split, anchor, or
+/// repeat ends the run: those can match without consuming this text.
+fn leading_literals(prog: &[Inst]) -> Vec<char> {
+    let mut out = Vec::new();
+    for inst in prog {
+        match inst {
+            Inst::Char(c) => out.push(*c),
+            _ => break,
+        }
+    }
+    out
+}
+
+fn byte_at(offsets: &[usize], char_idx: usize, fallback: usize) -> usize {
+    offsets.get(char_idx).copied().unwrap_or(fallback)
+}
+
 fn search(re: &Regex, text: &str, from_byte: usize, multiline: bool) -> Option<Match> {
     let chars: Vec<char> = text.chars().collect();
     let mut offsets: Vec<usize> = Vec::with_capacity(chars.len() + 1);
@@ -1502,17 +1726,38 @@ fn search(re: &Regex, text: &str, from_byte: usize, multiline: bool) -> Option<M
     let from_char = offsets
         .partition_point(|&off| off < from_byte)
         .min(chars.len());
-    let budget = (START_BUDGET + BUDGET_PER_CHAR * chars.len() as u64).min(MAX_BUDGET);
+    let budget = START_BUDGET
+        .saturating_add(BUDGET_PER_CHAR.saturating_mul(chars.len() as u64))
+        .min(MAX_BUDGET);
     let matcher = Matcher {
         text: &chars,
         progs: &re.progs,
         ci: re.ci,
         multiline,
         budget: Cell::new(budget),
+        give_up: Cell::new(false),
     };
+    let first = re.prog.first();
+    let prefix = leading_literals(&re.prog);
+    let text_end = offsets.last().copied().unwrap_or(0);
     for start in from_char..=chars.len() {
-        if matcher.budget.get() == 0 {
+        if matcher.give_up.get() || matcher.budget.get() == 0 {
             return None;
+        }
+        if !prefix.is_empty() {
+            let end = start + prefix.len();
+            let Some(window) = chars.get(start..end) else {
+                continue;
+            };
+            if !window
+                .iter()
+                .zip(&prefix)
+                .all(|(got, want)| matcher.char_eq(*got, *want))
+            {
+                continue;
+            }
+        } else if !matcher.start_can_match(first, start) {
+            continue;
         }
         let state = State {
             pos: start,
@@ -1537,18 +1782,66 @@ fn search(re: &Regex, text: &str, from_byte: usize, multiline: bool) -> Option<M
                 let open = pair.first().copied().flatten();
                 let close = pair.get(1).copied().flatten();
                 groups.push(match (open, close) {
-                    (Some(a), Some(b)) => Some((offsets[a], offsets[b])),
+                    (Some(a), Some(b)) if b >= a => Some((
+                        byte_at(&offsets, a, text_end),
+                        byte_at(&offsets, b, text_end),
+                    )),
                     _ => None,
                 });
             }
             return Some(Match {
-                start: offsets[start_char],
-                end: offsets[end_char],
+                start: byte_at(&offsets, start_char, text_end),
+                end: byte_at(&offsets, end_char, text_end),
                 groups,
             });
         }
     }
     None
+}
+
+struct CacheEntry {
+    pattern: String,
+    ignore_case: bool,
+    re: Arc<Regex>,
+}
+
+thread_local! {
+    static COMPILED: RefCell<Vec<CacheEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn compile_cached(pattern: &str, ignore_case: bool) -> Arc<Regex> {
+    if pattern.len() <= CACHE_MAX_PATTERN {
+        let hit = COMPILED.with(|slot| {
+            let mut cache = slot.borrow_mut();
+            let found = cache
+                .iter()
+                .position(|entry| entry.ignore_case == ignore_case && entry.pattern == pattern);
+            found.map(|index| {
+                let entry = cache.remove(index);
+                let re = Arc::clone(&entry.re);
+                cache.push(entry);
+                re
+            })
+        });
+        if let Some(re) = hit {
+            return re;
+        }
+    }
+    let re = Arc::new(compile_pattern(pattern, ignore_case));
+    if pattern.len() <= CACHE_MAX_PATTERN {
+        COMPILED.with(|slot| {
+            let mut cache = slot.borrow_mut();
+            if cache.len() >= CACHE_CAP {
+                cache.remove(0);
+            }
+            cache.push(CacheEntry {
+                pattern: pattern.to_string(),
+                ignore_case,
+                re: Arc::clone(&re),
+            });
+        });
+    }
+    re
 }
 
 /// The text and byte ranges (whole match first, then groups) of the match
@@ -1603,20 +1896,20 @@ pub struct Match {
 
 /// Find the first match and its capture groups.
 pub fn find_captures(pattern: &str, text: &str, ignore_case: bool) -> Option<Match> {
-    let re = compile_pattern(pattern, ignore_case);
+    let re = compile_cached(pattern, ignore_case);
     search(&re, text, 0, false)
 }
 
 /// Find the first match in multiline mode: '^' and '$' bind to line starts and
 /// line ends, and the '\_' atoms may cross line breaks.
 pub fn find_multiline(pattern: &str, text: &str, ignore_case: bool) -> Option<Match> {
-    let re = compile_pattern(pattern, ignore_case);
+    let re = compile_cached(pattern, ignore_case);
     search(&re, text, 0, true)
 }
 
 /// Find the first match at or after byte offset from.
 pub fn find_from(pattern: &str, text: &str, from: usize, ignore_case: bool) -> Option<Match> {
-    let re = compile_pattern(pattern, ignore_case);
+    let re = compile_cached(pattern, ignore_case);
     search(&re, text, from.min(text.len()), false)
 }
 
@@ -1691,5 +1984,360 @@ mod tests {
         let hit = find_captures("\\(a\\)b", "xab", false).unwrap();
         assert_eq!((hit.start, hit.end), (1, 3));
         assert_eq!(hit.groups, vec![Some((1, 2))]);
+    }
+
+    #[test]
+    fn an_overflowing_repeat_does_not_match_the_empty_string() {
+        assert_eq!(find(r"a\{99999999999\}", "a", false), None);
+        assert_eq!(find(r"a\{99999999999\}", "", false), None);
+        assert_eq!(find(r"a\{999999999999999999999\}", "aaaa", false), None);
+        assert!(matches!(
+            compile_pattern(r"a\{99999999999\}", false).prog.first(),
+            Some(Inst::Fail)
+        ));
+        // A minimum the engine cannot run is unsatisfiable, not shortened.
+        let text = "a".repeat(1000);
+        assert_eq!(find(r"a\{1001\}", &text, false), None);
+        assert_eq!(find(r"a\{1000\}", &text, false), Some((0, 1000)));
+        assert_eq!(find(r"a\{1000\}", &"a".repeat(999), false), None);
+        // A finite maximum above the cap stops at the cap.
+        let longer = "a".repeat(1001);
+        assert_eq!(find(r"a\{0,5000\}", &longer, false), Some((0, 1000)));
+        // Unbounded stars are not subject to the cap.
+        let stars = "a".repeat(1500);
+        assert_eq!(find("a*", &stars, false), Some((0, 1500)));
+    }
+
+    #[test]
+    fn nested_repeats_stay_a_counted_loop() {
+        let prog = compile_pattern(r"\(a\{80\}\)\{80\}", false);
+        assert!(
+            prog.prog.len() < 64,
+            "nested repeat unrolled into {} instructions",
+            prog.prog.len()
+        );
+        assert!(compile_pattern(r"a\{1000\}", false).prog.len() < 32);
+        // Unrolling would emit one Char per repetition. A counted loop
+        // emits the body once.
+        let chars = prog
+            .prog
+            .iter()
+            .filter(|inst| matches!(inst, Inst::Char('a')))
+            .count();
+        assert_eq!(chars, 1, "body was copied {chars} times");
+        assert!(prog.prog.iter().any(|inst| matches!(inst, Inst::Reset(_))));
+        assert!(
+            prog.prog
+                .iter()
+                .any(|inst| matches!(inst, Inst::IfLt { .. }))
+        );
+        let text = "a".repeat(80 * 80);
+        assert_eq!(
+            find(r"\(a\{80\}\)\{80\}", &text, false),
+            Some((0, text.len()))
+        );
+        assert_eq!(find(r"\(a\{80\}\)\{80\}", &"a".repeat(6399), false), None);
+        // Three levels still match exactly, and the program stays tiny.
+        let deep = compile_pattern(r"\(\(a\{10\}\)\{10\}\)\{10\}", false);
+        assert!(
+            deep.prog.len() < 80,
+            "deep repeat grew to {}",
+            deep.prog.len()
+        );
+        let thousand = "a".repeat(1000);
+        assert_eq!(
+            find(r"\(\(a\{10\}\)\{10\}\)\{10\}", &thousand, false),
+            Some((0, 1000))
+        );
+    }
+
+    #[test]
+    fn explosive_repeats_stop_on_the_step_budget() {
+        // Correct answer is "no match"; the budget must return that without
+        // exploring the whole exponential tree.
+        let text = "a".repeat(30);
+        assert_eq!(find(r"\(a\+\)\+b", &text, false), None);
+        assert_eq!(find(r"\(a*\)*b", &text, false), None);
+    }
+
+    #[test]
+    fn backreferences_do_not_panic_on_a_missing_group() {
+        // No group was opened: the backref matches empty, like a group that
+        // did not participate.
+        assert_eq!(find(r"\1", "abc", false), Some((0, 0)));
+        assert_eq!(find(r"\(a\)\?b\1", "b", false), Some((0, 1)));
+        assert_eq!(find(r"\(a\)\?b\1", "aba", false), Some((0, 3)));
+    }
+
+    #[test]
+    fn a_literal_prefix_skips_impossible_starts() {
+        let mut text = "a".repeat(20_000);
+        text.push_str("needle");
+        assert_eq!(find("needle", &text, false), Some((20_000, 20_006)));
+        assert_eq!(find("needle", &"a".repeat(20_000), false), None);
+        // The skip is in characters, then reported in bytes.
+        assert_eq!(find("你", "aa你", false), Some((2, 5)));
+        assert_eq!(find(r"\cNaN", "nan", false), Some((0, 3)));
+        // Case is part of the cache key.
+        assert_eq!(find("A", "a", false), None);
+        assert_eq!(find("A", "a", true), Some((0, 1)));
+        assert_eq!(find("A", "a", false), None);
+    }
+
+    #[test]
+    fn groups_past_the_capture_cap_still_match() {
+        let pattern = r"\(a\)".repeat(70);
+        let text = "a".repeat(70);
+        let hit = find_captures(&pattern, &text, false).unwrap();
+        assert_eq!((hit.start, hit.end), (0, 70));
+        assert_eq!(hit.groups.len(), MAX_GROUPS);
+        assert_eq!(hit.groups[0], Some((0, 1)));
+        assert_eq!(hit.groups[MAX_GROUPS - 1], Some((63, 64)));
+    }
+
+    #[test]
+    fn a_reversed_nongreedy_range_is_swapped() {
+        assert_eq!(find(r"a\{-5,2\}", "aaaa", false), Some((0, 2)));
+        assert_eq!(find(r"a\{4,2\}", "aaaa", false), Some((0, 4)));
+    }
+
+    fn exec_at(
+        prog: &[Inst],
+        progs: &[Vec<Inst>],
+        text: &str,
+        caps: Vec<Option<usize>>,
+    ) -> Option<usize> {
+        let chars: Vec<char> = text.chars().collect();
+        let matcher = Matcher {
+            text: &chars,
+            progs,
+            ci: false,
+            multiline: false,
+            budget: Cell::new(10_000),
+            give_up: Cell::new(false),
+        };
+        let state = State {
+            pos: 0,
+            caps,
+            zs: 0,
+            ze: None,
+            aux: Vec::new(),
+        };
+        matcher.exec(prog, state).map(|state| state.pos)
+    }
+
+    #[test]
+    fn a_reversed_backreference_fails_instead_of_underflowing() {
+        let prog = [Inst::Backref(0), Inst::Accept];
+        // close < open used to compute `to - from` and panic.
+        assert_eq!(exec_at(&prog, &[], "abcd", vec![Some(3), Some(1)]), None);
+        // Endpoints outside the text fail closed.
+        assert_eq!(exec_at(&prog, &[], "ab", vec![Some(0), Some(100)]), None);
+        // A capture in order still matches that slice.
+        assert_eq!(exec_at(&prog, &[], "abcd", vec![Some(0), Some(2)]), Some(2));
+        // An empty capture (close == open) matches empty and does not panic.
+        assert_eq!(exec_at(&prog, &[], "abcd", vec![Some(1), Some(1)]), Some(0));
+    }
+
+    #[test]
+    fn a_bad_program_counter_or_lookaround_fails_closed() {
+        assert_eq!(
+            exec_at(&[Inst::Jmp(50), Inst::Accept], &[], "abc", Vec::new()),
+            None
+        );
+        assert_eq!(
+            exec_at(
+                &[
+                    Inst::Look {
+                        positive: true,
+                        prog: 3,
+                    },
+                    Inst::Accept,
+                ],
+                &[],
+                "abc",
+                Vec::new(),
+            ),
+            None
+        );
+        // A save or counter slot past the state vector must not panic.
+        assert_eq!(
+            exec_at(&[Inst::Save(4), Inst::Accept], &[], "a", Vec::new()),
+            None
+        );
+        assert_eq!(
+            exec_at(&[Inst::Inc(0), Inst::Accept], &[], "a", Vec::new()),
+            None
+        );
+        assert_eq!(exec_at(&[Inst::Accept], &[], "abc", Vec::new()), Some(0));
+    }
+
+    #[test]
+    fn the_step_budget_aborts_before_an_explosive_search_finishes() {
+        let re = compile_pattern("abcdef", false);
+        let chars: Vec<char> = "abcdef".chars().collect();
+        let state = || State {
+            pos: 0,
+            caps: Vec::new(),
+            zs: 0,
+            ze: None,
+            aux: Vec::new(),
+        };
+        let starved = Matcher {
+            text: &chars,
+            progs: &re.progs,
+            ci: false,
+            multiline: false,
+            budget: Cell::new(1),
+            give_up: Cell::new(false),
+        };
+        assert!(starved.exec(&re.prog, state()).is_none());
+        let funded = Matcher {
+            text: &chars,
+            progs: &re.progs,
+            ci: false,
+            multiline: false,
+            budget: Cell::new(100),
+            give_up: Cell::new(false),
+        };
+        assert!(funded.exec(&re.prog, state()).is_some());
+
+        let started = std::time::Instant::now();
+        assert_eq!(find(r"\(a\+\)\+b", &"a".repeat(40), false), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let text = format!("{}b", "a".repeat(40));
+        assert_eq!(find(r"a\+b", &text, false), Some((0, text.len())));
+    }
+
+    #[test]
+    fn the_compile_cache_reuses_a_pattern_and_keeps_case_apart() {
+        COMPILED.with(|slot| slot.borrow_mut().clear());
+        COMPILE_COUNT.with(|count| count.set(0));
+        let pattern = "cache-proof-xyzzy";
+        let end = 2 + pattern.len();
+        assert_eq!(find(pattern, "xxcache-proof-xyzzy", false), Some((2, end)));
+        let once = COMPILE_COUNT.with(|count| count.get());
+        assert_eq!(once, 1);
+        assert_eq!(find(pattern, "xxcache-proof-xyzzy", false), Some((2, end)));
+        assert_eq!(COMPILE_COUNT.with(|count| count.get()), once);
+        // ignore_case is part of the key, so this is a second compilation.
+        assert_eq!(find(pattern, "xxcache-proof-xyzzy", true), Some((2, end)));
+        assert_eq!(COMPILE_COUNT.with(|count| count.get()), once + 1);
+        // A pattern past the cache limit is compiled on every search.
+        let huge = "z".repeat(CACHE_MAX_PATTERN + 1);
+        let before = COMPILE_COUNT.with(|count| count.get());
+        assert_eq!(find(&huge, "y", false), None);
+        assert_eq!(find(&huge, "y", false), None);
+        assert_eq!(COMPILE_COUNT.with(|count| count.get()), before + 2);
+    }
+
+    #[test]
+    fn the_compile_cache_drops_the_oldest_pattern() {
+        COMPILED.with(|slot| slot.borrow_mut().clear());
+        let patterns: Vec<String> = (0..CACHE_CAP).map(|n| format!("slot{n}token")).collect();
+        for pattern in &patterns {
+            assert_eq!(find(pattern, pattern, false), Some((0, pattern.len())));
+        }
+        COMPILE_COUNT.with(|count| count.set(0));
+        // Repeating the newest entry is a hit, so nothing is compiled.
+        let newest = patterns.last().expect("cache cap is non-zero");
+        assert_eq!(find(newest, newest, false), Some((0, newest.len())));
+        assert_eq!(COMPILE_COUNT.with(|count| count.get()), 0);
+        // One more pattern evicts the oldest. Searching that one compiles again.
+        assert_eq!(
+            find("one-past-the-cache", "one-past-the-cache", false),
+            Some((0, 18))
+        );
+        // Re-searching the evicted oldest compiles it again. The previous
+        // newest is still cached, so that search does not.
+        assert_eq!(
+            find(&patterns[0], &patterns[0], false),
+            Some((0, patterns[0].len()))
+        );
+        assert_eq!(find(newest, newest, false), Some((0, newest.len())));
+        assert_eq!(COMPILE_COUNT.with(|count| count.get()), 2);
+    }
+
+    #[test]
+    fn an_open_upper_bound_is_not_capped_and_an_empty_minimum_is_zero() {
+        assert_eq!(find(r"a\{5,\}", &"a".repeat(1500), false), Some((0, 1500)));
+        assert_eq!(find(r"a\{,2\}", "", false), Some((0, 0)));
+        assert_eq!(find(r"a\{,2\}", "aaa", false), Some((0, 2)));
+        assert_eq!(find(r"a\{1001,2000\}", &"a".repeat(1000), false), None);
+        assert_eq!(find(r"\va{99999999999}", "a", false), None);
+        // Greedy counted ranges still give characters back to the rest.
+        assert_eq!(find(r"a\{2,4\}b", "aaab", false), Some((0, 4)));
+        assert_eq!(find(r"a\{2,4\}b", "aaaab", false), Some((0, 5)));
+        assert_eq!(find(r"a\{-2,4\}b", "aaab", false), Some((0, 4)));
+        assert_eq!(find(r"a\{0\}b", "b", false), Some((0, 1)));
+        assert_eq!(find(r"a\{0\}b", "ab", false), Some((1, 2)));
+        let hit = find_captures(r"\(a\)\{3\}", "zaaa", false).unwrap();
+        assert_eq!((hit.start, hit.end), (1, 4));
+        assert_eq!(hit.groups, vec![Some((3, 4))]);
+    }
+
+    #[test]
+    fn a_leading_literal_does_not_hide_classes_or_alternatives() {
+        assert_eq!(find("[0-9][0-9]", "ab12", false), Some((2, 4)));
+        assert_eq!(find(r"foo\|bar", "xxbar", false), Some((2, 5)));
+        assert_eq!(find("a*", "bbb", false), Some((0, 0)));
+        assert_eq!(find("x.z", "\n\nxyz", false), Some((2, 5)));
+        assert_eq!(find("你你", "a你你", false), Some((1, 7)));
+        let mut text = "x".repeat(5_000);
+        text.push_str("NaN");
+        assert_eq!(find(r"\cnan", &text, false), Some((5_000, 5_003)));
+        // Non-ASCII case folding still goes through Unicode lowercase.
+        assert_eq!(find("Σ", "σ", true), Some((0, "σ".len())));
+        assert_eq!(find("Σ", "σ", false), None);
+    }
+
+    #[test]
+    fn extra_groups_do_not_renumber_the_first_backreference() {
+        let pattern = format!(r"\(q\){}\1", r"\(a\)".repeat(69));
+        let text = format!("q{}q", "a".repeat(69));
+        let hit = find_captures(&pattern, &text, false).unwrap();
+        assert_eq!((hit.start, hit.end), (0, text.len()));
+        assert_eq!(hit.groups.len(), MAX_GROUPS);
+        assert_eq!(hit.groups[0], Some((0, 1)));
+        // \9 with no ninth group matches empty, like a group that did not run.
+        assert_eq!(find(r"\(a\)\9", "a", false), Some((0, 1)));
+    }
+
+    #[test]
+    fn a_long_greedy_repeat_gives_characters_back() {
+        // One stack frame per `a` used to fill an 8192-frame cap and drop
+        // the choice that lets `ab` match, so this returned None.
+        let text = format!("{}b", "a".repeat(10_000));
+        assert_eq!(find("a*ab", &text, false), Some((0, text.len())));
+        let longer = format!("{}b", "a".repeat(50_000));
+        assert_eq!(find(".*b", &longer, false), Some((0, longer.len())));
+        // More than one character has to be given back.
+        let two = format!("{}ab", "a".repeat(10_000));
+        assert_eq!(find("a*aab", &two, false), Some((0, two.len())));
+        let captured = format!("{}b", "a".repeat(100));
+        let hit = find_captures(r"\(a\)*ab", &captured, false).unwrap();
+        assert_eq!((hit.start, hit.end), (0, captured.len()));
+        assert_eq!(hit.groups, vec![Some((98, 99))]);
+    }
+
+    #[test]
+    fn the_backtrack_stack_fails_closed_at_its_byte_budget() {
+        let pattern = format!(r"{}a*ab", r"\(x\)".repeat(MAX_GROUPS));
+        // A full capture vector plus a modest star still fits and matches.
+        let modest = format!("{}{}b", "x".repeat(MAX_GROUPS), "a".repeat(1_000));
+        assert_eq!(find(&pattern, &modest, false), Some((0, modest.len())));
+        // The same star, long enough that saved states would pass the byte
+        // budget, stops the search. It does not drop branches and keep going,
+        // and it does not spend the time to allocate gigabytes.
+        let one = stacked_frame_bytes(MAX_GROUPS * 2, 1);
+        let too_many = MAX_STACK_BYTES / one + 64;
+        let huge = format!("{}{}b", "x".repeat(MAX_GROUPS), "a".repeat(too_many));
+        let started = std::time::Instant::now();
+        assert_eq!(find(&pattern, &huge, false), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "stack budget took {:?}",
+            started.elapsed()
+        );
     }
 }
