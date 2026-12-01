@@ -1635,7 +1635,14 @@ impl Matcher<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPILE_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
 fn compile_pattern(pattern: &str, ignore_case: bool) -> Regex {
+    #[cfg(test)]
+    COMPILE_COUNT.with(|count| count.set(count.get() + 1));
     let mut parser = Parser::new(pattern);
     let branches = parser.parse_alt();
     let mut ctx = Ctx {
@@ -1980,6 +1987,20 @@ mod tests {
             prog.prog.len()
         );
         assert!(compile_pattern(r"a\{1000\}", false).prog.len() < 32);
+        // Unrolling would emit one Char per repetition. A counted loop
+        // emits the body once.
+        let chars = prog
+            .prog
+            .iter()
+            .filter(|inst| matches!(inst, Inst::Char('a')))
+            .count();
+        assert_eq!(chars, 1, "body was copied {chars} times");
+        assert!(prog.prog.iter().any(|inst| matches!(inst, Inst::Reset(_))));
+        assert!(
+            prog.prog
+                .iter()
+                .any(|inst| matches!(inst, Inst::IfLt { .. }))
+        );
         let text = "a".repeat(80 * 80);
         assert_eq!(
             find(r"\(a\{80\}\)\{80\}", &text, false),
@@ -2048,5 +2069,204 @@ mod tests {
     fn a_reversed_nongreedy_range_is_swapped() {
         assert_eq!(find(r"a\{-5,2\}", "aaaa", false), Some((0, 2)));
         assert_eq!(find(r"a\{4,2\}", "aaaa", false), Some((0, 4)));
+    }
+
+    fn exec_at(
+        prog: &[Inst],
+        progs: &[Vec<Inst>],
+        text: &str,
+        caps: Vec<Option<usize>>,
+    ) -> Option<usize> {
+        let chars: Vec<char> = text.chars().collect();
+        let matcher = Matcher {
+            text: &chars,
+            progs,
+            ci: false,
+            multiline: false,
+            budget: Cell::new(10_000),
+        };
+        let state = State {
+            pos: 0,
+            caps,
+            zs: 0,
+            ze: None,
+            aux: Vec::new(),
+        };
+        matcher.exec(prog, state).map(|state| state.pos)
+    }
+
+    #[test]
+    fn a_reversed_backreference_fails_instead_of_underflowing() {
+        let prog = [Inst::Backref(0), Inst::Accept];
+        // close < open used to compute `to - from` and panic.
+        assert_eq!(exec_at(&prog, &[], "abcd", vec![Some(3), Some(1)]), None);
+        // Endpoints outside the text fail closed.
+        assert_eq!(exec_at(&prog, &[], "ab", vec![Some(0), Some(100)]), None);
+        // A capture in order still matches that slice.
+        assert_eq!(exec_at(&prog, &[], "abcd", vec![Some(0), Some(2)]), Some(2));
+        // An empty capture (close == open) matches empty and does not panic.
+        assert_eq!(exec_at(&prog, &[], "abcd", vec![Some(1), Some(1)]), Some(0));
+    }
+
+    #[test]
+    fn a_bad_program_counter_or_lookaround_fails_closed() {
+        assert_eq!(
+            exec_at(&[Inst::Jmp(50), Inst::Accept], &[], "abc", Vec::new()),
+            None
+        );
+        assert_eq!(
+            exec_at(
+                &[
+                    Inst::Look {
+                        positive: true,
+                        prog: 3,
+                    },
+                    Inst::Accept,
+                ],
+                &[],
+                "abc",
+                Vec::new(),
+            ),
+            None
+        );
+        // A save or counter slot past the state vector must not panic.
+        assert_eq!(
+            exec_at(&[Inst::Save(4), Inst::Accept], &[], "a", Vec::new()),
+            None
+        );
+        assert_eq!(
+            exec_at(&[Inst::Inc(0), Inst::Accept], &[], "a", Vec::new()),
+            None
+        );
+        assert_eq!(exec_at(&[Inst::Accept], &[], "abc", Vec::new()), Some(0));
+    }
+
+    #[test]
+    fn the_step_budget_aborts_before_an_explosive_search_finishes() {
+        let re = compile_pattern("abcdef", false);
+        let chars: Vec<char> = "abcdef".chars().collect();
+        let state = || State {
+            pos: 0,
+            caps: Vec::new(),
+            zs: 0,
+            ze: None,
+            aux: Vec::new(),
+        };
+        let starved = Matcher {
+            text: &chars,
+            progs: &re.progs,
+            ci: false,
+            multiline: false,
+            budget: Cell::new(1),
+        };
+        assert!(starved.exec(&re.prog, state()).is_none());
+        let funded = Matcher {
+            text: &chars,
+            progs: &re.progs,
+            ci: false,
+            multiline: false,
+            budget: Cell::new(100),
+        };
+        assert!(funded.exec(&re.prog, state()).is_some());
+
+        let started = std::time::Instant::now();
+        assert_eq!(find(r"\(a\+\)\+b", &"a".repeat(40), false), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        let text = format!("{}b", "a".repeat(40));
+        assert_eq!(find(r"a\+b", &text, false), Some((0, text.len())));
+    }
+
+    #[test]
+    fn the_compile_cache_reuses_a_pattern_and_keeps_case_apart() {
+        COMPILED.with(|slot| slot.borrow_mut().clear());
+        COMPILE_COUNT.with(|count| count.set(0));
+        let pattern = "cache-proof-xyzzy";
+        let end = 2 + pattern.len();
+        assert_eq!(find(pattern, "xxcache-proof-xyzzy", false), Some((2, end)));
+        let once = COMPILE_COUNT.with(|count| count.get());
+        assert_eq!(once, 1);
+        assert_eq!(find(pattern, "xxcache-proof-xyzzy", false), Some((2, end)));
+        assert_eq!(COMPILE_COUNT.with(|count| count.get()), once);
+        // ignore_case is part of the key, so this is a second compilation.
+        assert_eq!(find(pattern, "xxcache-proof-xyzzy", true), Some((2, end)));
+        assert_eq!(COMPILE_COUNT.with(|count| count.get()), once + 1);
+        // A pattern past the cache limit is compiled on every search.
+        let huge = "z".repeat(CACHE_MAX_PATTERN + 1);
+        let before = COMPILE_COUNT.with(|count| count.get());
+        assert_eq!(find(&huge, "y", false), None);
+        assert_eq!(find(&huge, "y", false), None);
+        assert_eq!(COMPILE_COUNT.with(|count| count.get()), before + 2);
+    }
+
+    #[test]
+    fn the_compile_cache_drops_the_oldest_pattern() {
+        COMPILED.with(|slot| slot.borrow_mut().clear());
+        let patterns: Vec<String> = (0..CACHE_CAP).map(|n| format!("slot{n}token")).collect();
+        for pattern in &patterns {
+            assert_eq!(find(pattern, pattern, false), Some((0, pattern.len())));
+        }
+        COMPILE_COUNT.with(|count| count.set(0));
+        // Repeating the newest entry is a hit, so nothing is compiled.
+        let newest = patterns.last().expect("cache cap is non-zero");
+        assert_eq!(find(newest, newest, false), Some((0, newest.len())));
+        assert_eq!(COMPILE_COUNT.with(|count| count.get()), 0);
+        // One more pattern evicts the oldest. Searching that one compiles again.
+        assert_eq!(
+            find("one-past-the-cache", "one-past-the-cache", false),
+            Some((0, 18))
+        );
+        // Re-searching the evicted oldest compiles it again. The previous
+        // newest is still cached, so that search does not.
+        assert_eq!(
+            find(&patterns[0], &patterns[0], false),
+            Some((0, patterns[0].len()))
+        );
+        assert_eq!(find(newest, newest, false), Some((0, newest.len())));
+        assert_eq!(COMPILE_COUNT.with(|count| count.get()), 2);
+    }
+
+    #[test]
+    fn an_open_upper_bound_is_not_capped_and_an_empty_minimum_is_zero() {
+        assert_eq!(find(r"a\{5,\}", &"a".repeat(1500), false), Some((0, 1500)));
+        assert_eq!(find(r"a\{,2\}", "", false), Some((0, 0)));
+        assert_eq!(find(r"a\{,2\}", "aaa", false), Some((0, 2)));
+        assert_eq!(find(r"a\{1001,2000\}", &"a".repeat(1000), false), None);
+        assert_eq!(find(r"\va{99999999999}", "a", false), None);
+        // Greedy counted ranges still give characters back to the rest.
+        assert_eq!(find(r"a\{2,4\}b", "aaab", false), Some((0, 4)));
+        assert_eq!(find(r"a\{2,4\}b", "aaaab", false), Some((0, 5)));
+        assert_eq!(find(r"a\{-2,4\}b", "aaab", false), Some((0, 4)));
+        assert_eq!(find(r"a\{0\}b", "b", false), Some((0, 1)));
+        assert_eq!(find(r"a\{0\}b", "ab", false), Some((1, 2)));
+        let hit = find_captures(r"\(a\)\{3\}", "zaaa", false).unwrap();
+        assert_eq!((hit.start, hit.end), (1, 4));
+        assert_eq!(hit.groups, vec![Some((3, 4))]);
+    }
+
+    #[test]
+    fn a_leading_literal_does_not_hide_classes_or_alternatives() {
+        assert_eq!(find("[0-9][0-9]", "ab12", false), Some((2, 4)));
+        assert_eq!(find(r"foo\|bar", "xxbar", false), Some((2, 5)));
+        assert_eq!(find("a*", "bbb", false), Some((0, 0)));
+        assert_eq!(find("x.z", "\n\nxyz", false), Some((2, 5)));
+        assert_eq!(find("你你", "a你你", false), Some((1, 7)));
+        let mut text = "x".repeat(5_000);
+        text.push_str("NaN");
+        assert_eq!(find(r"\cnan", &text, false), Some((5_000, 5_003)));
+        // Non-ASCII case folding still goes through Unicode lowercase.
+        assert_eq!(find("Σ", "σ", true), Some((0, "σ".len())));
+        assert_eq!(find("Σ", "σ", false), None);
+    }
+
+    #[test]
+    fn extra_groups_do_not_renumber_the_first_backreference() {
+        let pattern = format!(r"\(q\){}\1", r"\(a\)".repeat(69));
+        let text = format!("q{}q", "a".repeat(69));
+        let hit = find_captures(&pattern, &text, false).unwrap();
+        assert_eq!((hit.start, hit.end), (0, text.len()));
+        assert_eq!(hit.groups.len(), MAX_GROUPS);
+        assert_eq!(hit.groups[0], Some((0, 1)));
+        // \9 with no ninth group matches empty, like a group that did not run.
+        assert_eq!(find(r"\(a\)\9", "a", false), Some((0, 1)));
     }
 }

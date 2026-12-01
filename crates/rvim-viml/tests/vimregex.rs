@@ -671,3 +671,73 @@ fn literal_search_finds_a_needle_in_a_long_line() {
     assert_eq!(m("needle", &text), Some((20_000, 20_006)));
     assert_eq!(m("你", "aa你"), Some((2, 5)));
 }
+
+#[test]
+fn a_minimum_above_the_cap_does_not_shrink_to_a_shorter_match() {
+    let text = "a".repeat(1000);
+    // The old parser turned an overflowing count into 0, which matches "".
+    assert_eq!(m(r"a\{99999999999\}", ""), None);
+    assert_eq!(m(r"a\{99999999999\}", &text), None);
+    assert_eq!(m(r"a\{1001\}", &text), None);
+    assert_eq!(m(r"a\{1001,2000\}", &text), None);
+    assert_eq!(m(r"a\{2000,1001\}", &"a".repeat(2000)), None);
+    // An open upper bound is not the same as a finite maximum: it stays unbounded.
+    assert_eq!(m(r"a\{5,\}", &"a".repeat(1500)), Some((0, 1500)));
+    // An empty minimum means zero, not "the digits did not fit".
+    assert_eq!(m(r"a\{,2\}", ""), Some((0, 0)));
+    assert_eq!(m(r"a\{,2\}", "aaa"), Some((0, 2)));
+    assert_eq!(m(r"\va{99999999999}", "a"), None);
+}
+
+#[test]
+fn counted_repeats_backtrack_and_keep_the_last_capture() {
+    assert_eq!(m(r"a\{2,4\}", "aaaaa"), Some((0, 4)));
+    assert_eq!(m(r"a\{2,4\}b", "aaab"), Some((0, 4)));
+    assert_eq!(m(r"a\{2,4\}b", "aaaab"), Some((0, 5)));
+    assert_eq!(m(r"a\{-2,4\}b", "aaab"), Some((0, 4)));
+    assert_eq!(m(r"a\{0\}b", "b"), Some((0, 1)));
+    assert_eq!(m(r"a\{0\}b", "ab"), Some((1, 2)));
+    let hit = caps(r"\(a\)\{3\}", "zaaa").unwrap();
+    assert_eq!((hit.start, hit.end), (1, 4));
+    assert_eq!(hit.groups, vec![Some((3, 4))]);
+    // Three nested counted repeats compile to one body and match the product.
+    assert_eq!(
+        m(r"\(\(a\{10\}\)\{10\}\)\{10\}", &"a".repeat(1000)),
+        Some((0, 1000))
+    );
+    assert_eq!(m(r"\(\(a\{10\}\)\{10\}\)\{10\}", &"a".repeat(999)), None);
+}
+
+#[test]
+fn a_leading_literal_does_not_skip_a_real_match() {
+    assert_eq!(m("[0-9][0-9]", "ab12"), Some((2, 4)));
+    assert_eq!(m(r"foo\|bar", "xxbar"), Some((2, 5)));
+    // A star can match empty, so the search must still try a start of 'b'.
+    assert_eq!(m("a*", "bbb"), Some((0, 0)));
+    assert_eq!(m("x.z", "\n\nxyz"), Some((2, 5)));
+    assert_eq!(m("你你", "a你你"), Some((1, 7)));
+    let mut text = "x".repeat(5_000);
+    text.push_str("NaN");
+    assert_eq!(find(r"\cnan", &text, false), Some((5_000, 5_003)));
+}
+
+#[test]
+fn extra_groups_keep_the_first_backreference() {
+    let pattern = format!(r"\(q\){}\1", r"\(a\)".repeat(69));
+    let text = format!("q{}q", "a".repeat(69));
+    assert_eq!(m(&pattern, &text), Some((0, text.len())));
+    assert_eq!(m(r"\(a\)\9", "a"), Some((0, 1)));
+}
+
+#[test]
+fn an_explosive_repeat_returns_without_matching() {
+    let started = std::time::Instant::now();
+    assert_eq!(m(r"\(a\+\)\+b", &"a".repeat(40)), None);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "explosive repeat ran for {:?}",
+        started.elapsed()
+    );
+    let text = format!("{}b", "a".repeat(40));
+    assert_eq!(m(r"a\+b", &text), Some((0, text.len())));
+}
