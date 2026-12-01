@@ -1,13 +1,27 @@
 //! File reading/writing and the unix/dos/mac line-ending model.
+//!
+//! A regular, unencrypted, non-empty file is opened with a read-only memory
+//! map. Line breaks are indexed in place, so the open path does not allocate
+//! a `Vec<u8>` of the contents, a second normalised copy, or an `Rc<str>` per
+//! line. Encrypted files are decrypted into one buffer and then indexed the
+//! same way. Empty files, non-regular files (fifo, device, directory), and a
+//! failed mapping use a single `read` into that shared buffer.
+//!
+//! Copies that remain on purpose: saving serialises the buffer, `:read` still
+//! returns an owned `String`, and an edit copies the lines it touches (the
+//! undo record stores those lines as `String`s). A concurrent truncate of a
+//! mapped file is undefined.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
+use std::rc::Rc;
 
 use rvim_core::{VimError, VimResult};
 
 use crate::buffer::{Buffer, FileFormat};
 use crate::crypt::{self, CryptMethod};
+use crate::line::{FileBytes, Line};
 
 /// UTF-8 byte-order mark (`U+FEFF` encoded as EF BB BF).
 const UTF8_BOM: char = '\u{feff}';
@@ -21,6 +35,214 @@ pub fn split_bom(raw: &str) -> (bool, &str) {
     match raw.strip_prefix(UTF8_BOM) {
         Some(rest) => (true, rest),
         None => (false, raw),
+    }
+}
+
+/// Bytes plus the encryption method that produced them (`None` when the file
+/// was stored in plaintext).
+pub(crate) struct LoadedFile {
+    pub bytes: Rc<FileBytes>,
+    pub method: Option<CryptMethod>,
+}
+
+/// A buffer's text after BOM stripping and line-break indexing.
+///
+/// `lines` are ranges into `bytes` (or one empty owned line when the file has
+/// no text). No line owns a private copy of its characters.
+pub(crate) struct PreparedText {
+    pub format: FileFormat,
+    pub final_newline: bool,
+    pub bomb: bool,
+    pub ml_empty: bool,
+    pub lines: Vec<Line>,
+}
+
+/// Open `path` for the buffer.
+///
+/// `Ok(None)` means the file does not exist, which Vim treats as a new empty
+/// buffer rather than an error (fileio.c:500-512).
+pub(crate) fn load_file(path: &Path, key: &str) -> VimResult<Option<LoadedFile>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(open_error(path, &err)),
+    };
+    let meta = file.metadata().map_err(|err| open_error(path, &err))?;
+    // Regular files with a non-zero size are the case memory-mapping is for.
+    // A zero-length map fails on Linux, and procfs files often report size 0
+    // while still having bytes to read. Non-regular files (fifos, devices)
+    // are not mapped.
+    if meta.is_file() && meta.len() > 0 && meta.len() <= isize::MAX as u64 {
+        if let Ok(map) = map_readonly(&file) {
+            return Ok(Some(finish_load(path, key, FileBytes::mapped(map))?));
+        }
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .map_err(|err| open_error(path, &err))?;
+    Ok(Some(finish_load(path, key, FileBytes::owned(data))?))
+}
+
+/// Map `file` read-only.
+///
+/// The file descriptor is not written, and edits copy a line out of the map
+/// before replacing it. Dropping `file` afterwards is safe: the mapping keeps
+/// the pages. Another process truncating the file while it is mapped is
+/// undefined (SIGBUS on Unix) and is a documented limit of this open path.
+#[allow(unsafe_code)]
+fn map_readonly(file: &File) -> std::io::Result<memmap2::Mmap> {
+    // SAFETY: `file` was opened read-only and this map is never mutated.
+    // See the comment on the function.
+    unsafe { memmap2::Mmap::map(file) }
+}
+
+fn finish_load(path: &Path, key: &str, bytes: FileBytes) -> VimResult<LoadedFile> {
+    // Plaintext must not go through `decrypt_if_needed`: that copies the
+    // whole buffer even when the magic is absent.
+    if bytes.as_bytes().starts_with(b"VimCrypt~") {
+        let (plain, method) = crypt::decrypt_if_needed(bytes.as_bytes(), key)?;
+        ensure_utf8(path, &plain)?;
+        return Ok(LoadedFile {
+            bytes: Rc::new(FileBytes::owned(plain)),
+            method,
+        });
+    }
+    ensure_utf8(path, bytes.as_bytes())?;
+    Ok(LoadedFile {
+        bytes: Rc::new(bytes),
+        method: None,
+    })
+}
+
+fn open_error(path: &Path, err: &std::io::Error) -> VimError {
+    VimError::new("E484", format!("Can't open file {}: {err}", path.display()))
+}
+
+fn ensure_utf8(path: &Path, bytes: &[u8]) -> VimResult<()> {
+    std::str::from_utf8(bytes).map(|_| ()).map_err(|err| {
+        VimError::new(
+            "E474",
+            format!("Invalid UTF-8 in {}: {err}", path.display()),
+        )
+    })
+}
+
+/// Index `text` the way [`Buffer::from_text`] does, with one copy of the input
+/// and no per-line `String`.
+pub(crate) fn prepare_from_str(text: &str) -> PreparedText {
+    prepare_text(Rc::new(FileBytes::owned(text.as_bytes().to_vec())))
+}
+
+pub(crate) fn prepare_text(bytes: Rc<FileBytes>) -> PreparedText {
+    let (bomb, offset, format, final_newline, ml_empty, spans) = {
+        let raw = bytes.as_bytes();
+        debug_assert!(
+            std::str::from_utf8(raw).is_ok(),
+            "caller validates UTF-8 before indexing"
+        );
+        let (bomb, offset) = split_bom_bytes(raw);
+        let body = &raw[offset..];
+        let indexed = index_body(body);
+        (
+            bomb,
+            offset,
+            indexed.format,
+            indexed.final_newline,
+            body.is_empty(),
+            indexed.spans,
+        )
+    };
+    let lines = if ml_empty {
+        vec![Line::empty()]
+    } else {
+        spans
+            .into_iter()
+            .map(|(start, end)| Line::shared(Rc::clone(&bytes), offset + start, offset + end))
+            .collect()
+    };
+    PreparedText {
+        format,
+        final_newline,
+        bomb,
+        ml_empty,
+        lines,
+    }
+}
+
+fn split_bom_bytes(raw: &[u8]) -> (bool, usize) {
+    const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+    if raw.starts_with(&BOM) {
+        (true, BOM.len())
+    } else {
+        (false, 0)
+    }
+}
+
+struct IndexedBody {
+    format: FileFormat,
+    final_newline: bool,
+    spans: Vec<(usize, usize)>,
+}
+
+/// Detect the file format the same way [`normalise_input`] does, then record
+/// each line as a range that excludes the terminator.
+///
+/// DOS (`\r\n` present): `\n` separates lines and a `\r` immediately before
+/// that `\n` is the CR of CRLF, not line text. A lone `\r` stays in the line.
+/// Mac (a `\r` and no `\r\n`): both `\r` and `\n` separate lines, because
+/// normalising `\r` to `\n` leaves existing `\n` as breaks too.
+/// Unix: only `\n` separates lines.
+fn index_body(body: &[u8]) -> IndexedBody {
+    let format = detect_format(body);
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < body.len() {
+        let byte = body[i];
+        let is_break = match format {
+            FileFormat::Mac => byte == b'\n' || byte == b'\r',
+            FileFormat::Unix | FileFormat::Dos => byte == b'\n',
+        };
+        if is_break {
+            let mut end = i;
+            if format == FileFormat::Dos && end > start && body[end - 1] == b'\r' {
+                end -= 1;
+            }
+            spans.push((start, end));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < body.len() || spans.is_empty() {
+        spans.push((start, body.len()));
+    }
+    let final_newline = match format {
+        FileFormat::Unix | FileFormat::Dos => body.ends_with(b"\n"),
+        FileFormat::Mac => body.ends_with(b"\n") || body.ends_with(b"\r"),
+    };
+    IndexedBody {
+        format,
+        final_newline,
+        spans,
+    }
+}
+
+fn detect_format(body: &[u8]) -> FileFormat {
+    let mut saw_cr = false;
+    let mut i = 0usize;
+    while i < body.len() {
+        if body[i] == b'\n' && i > 0 && body[i - 1] == b'\r' {
+            return FileFormat::Dos;
+        }
+        if body[i] == b'\r' {
+            saw_cr = true;
+        }
+        i += 1;
+    }
+    if saw_cr {
+        FileFormat::Mac
+    } else {
+        FileFormat::Unix
     }
 }
 
@@ -49,31 +271,36 @@ pub fn normalise_input(raw: &str) -> (FileFormat, String, bool) {
 
 /// Read a file as UTF-8. `Ok(None)` means the file does not exist, which Vim
 /// treats as a new (empty) buffer rather than an error (fileio.c:500-512).
+///
+/// This is the owned-string API (`:read` and callers that want the raw text).
+/// It copies the bytes into a `String` once. [`Buffer::open`](crate::Buffer::open)
+/// does not use it.
 pub fn read_file_opt(path: &Path) -> VimResult<Option<String>> {
     Ok(read_file_opt_crypt(path, "")?.map(|(text, _)| text))
 }
 
 /// Read a file, decrypting it when it starts with a Vim encryption header.
-/// Returns the text plus the method that was used (None for a plain file).
+/// Returns the raw text (BOM and original line endings included) plus the
+/// method that was used (`None` for a plain file).
 pub fn read_file_opt_crypt(
     path: &Path,
     key: &str,
 ) -> VimResult<Option<(String, Option<CryptMethod>)>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(VimError::new(
-                "E484",
-                format!("Can't open file {}: {e}", path.display()),
-            ));
-        }
+    let Some(loaded) = load_file(path, key)? else {
+        return Ok(None);
     };
-    let (bytes, method) = crypt::decrypt_if_needed(&bytes, key)?;
-    // M1 assumes UTF-8; the encoding subsystem (M6) will plug in here.
-    String::from_utf8(bytes)
-        .map(|text| Some((text, method)))
-        .map_err(|e| VimError::new("E474", format!("Invalid UTF-8 in {}: {e}", path.display())))
+    let vec = match Rc::try_unwrap(loaded.bytes) {
+        Ok(bytes) => bytes.into_vec(),
+        Err(bytes) => bytes.as_bytes().to_vec(),
+    };
+    // `load_file` already rejected invalid UTF-8. `from_utf8` moves `vec`.
+    let text = String::from_utf8(vec).map_err(|err| {
+        VimError::new(
+            "E474",
+            format!("Invalid UTF-8 in {}: {err}", path.display()),
+        )
+    })?;
+    Ok(Some((text, loaded.method)))
 }
 
 /// Read a file as UTF-8, reporting a missing file as E484.
@@ -145,6 +372,8 @@ pub fn serialize_buffer(buffer: &Buffer) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[test]
@@ -219,5 +448,286 @@ mod tests {
         write_file(&path, &bomb).unwrap();
         assert_eq!(fs::read(&path).unwrap(), vec![0xEF, 0xBB, 0xBF]);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn indexed_lines_match_normalised_split() {
+        let samples = [
+            "",
+            "\n",
+            "a",
+            "a\n",
+            "a\nb",
+            "a\nb\n",
+            "a\n\nb\n",
+            "\n\n",
+            "a\r\nb\r\n",
+            "a\r\nb",
+            "\r\n",
+            "a\r\n\r\nb",
+            "a\r\nb\nc\r\n",
+            "a\rb\rc\r\n",
+            "\r\n\r",
+            "a\rb\r",
+            "a\rb",
+            "\r",
+            "a\n\rb",
+            "a\rb\nc\r",
+            "\u{feff}alpha\nbeta\n",
+            "\u{feff}",
+            "\u{feff}\n",
+            "é\nあ\n",
+            "a\r\nb\rc",
+            "\0a\n\0b",
+        ];
+        for sample in samples {
+            let buf = Buffer::from_text(1, sample);
+            let (bomb, text) = split_bom(sample);
+            let (format, normalised, final_nl) = normalise_input(text);
+            let parsed = rvim_core::text::split_lines(&normalised);
+            assert_eq!(buf.is_bomb(), bomb, "{sample:?}");
+            assert_eq!(buf.fileformat(), format, "{sample:?}");
+            assert_eq!(buf.has_final_newline(), final_nl, "{sample:?}");
+            assert_eq!(buf.is_empty_buffer(), text.is_empty(), "{sample:?}");
+            assert_eq!(buf.line_count(), parsed.len(), "{sample:?}");
+            for (i, (line, _)) in parsed.iter().enumerate() {
+                assert_eq!(
+                    buf.line_str(i).unwrap(),
+                    line.as_str(),
+                    "{sample:?} line {i}"
+                );
+            }
+            if text.is_empty() {
+                assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Owned);
+            } else {
+                assert!(
+                    buf.lines()
+                        .iter()
+                        .all(|line| line.backing() == crate::LineBacking::Shared),
+                    "from_text should share one buffer, not a string per line: {sample:?}"
+                );
+                assert!(
+                    buf.lines()
+                        .iter()
+                        .all(|line| line.text_points_into_shared())
+                );
+                if buf.line_count() > 1 {
+                    assert!(buf.lines()[0].shares_allocation_with(&buf.lines()[1]));
+                }
+            }
+        }
+    }
+
+    fn temp_file(label: &str) -> std::path::PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("rvim_mmap_{label}_{}_{n}.txt", std::process::id()))
+    }
+
+    #[test]
+    fn regular_file_is_mapped_and_edit_copies_only_that_line() {
+        let path = temp_file("edit");
+        fs::write(&path, b"alpha\nbeta\ngamma\n").unwrap();
+        let mut buf = Buffer::open(1, &path).unwrap();
+        assert_eq!(
+            buf.mapped_file_len(),
+            Some(fs::metadata(&path).unwrap().len() as usize)
+        );
+        assert!(
+            buf.lines()
+                .iter()
+                .all(|line| line.backing() == crate::LineBacking::Mmap)
+        );
+        assert!(
+            buf.lines()
+                .iter()
+                .all(|line| line.text_points_into_shared())
+        );
+        assert!(buf.lines()[0].shares_allocation_with(&buf.lines()[2]));
+        assert_eq!(buf.line_str(0).unwrap(), "alpha");
+        assert_eq!(buf.line_str(1).unwrap(), "beta");
+        assert!(buf.has_final_newline());
+        #[cfg(target_os = "linux")]
+        {
+            let maps = fs::read_to_string("/proc/self/maps").unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                maps.contains(name),
+                "mapped file {name} missing from /proc/self/maps"
+            );
+        }
+
+        buf.set_line_text(1, "BETA".to_string()).unwrap();
+        assert_eq!(buf.line_str(1).unwrap(), "BETA");
+        assert_eq!(buf.lines()[1].backing(), crate::LineBacking::Owned);
+        assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Mmap);
+        assert_eq!(buf.lines()[2].backing(), crate::LineBacking::Mmap);
+        assert!(buf.lines()[0].shares_allocation_with(&buf.lines()[2]));
+        assert!(buf.lines()[0].text_points_into_shared());
+        assert!(!buf.lines()[1].text_points_into_shared());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dos_mac_and_bom_files_map_without_copying_lines() {
+        let dos = temp_file("dos");
+        fs::write(&dos, b"one\r\ntwo\r\n").unwrap();
+        let buf = Buffer::open(1, &dos).unwrap();
+        assert_eq!(buf.fileformat(), FileFormat::Dos);
+        assert_eq!(buf.line_str(0).unwrap(), "one");
+        assert_eq!(buf.line_str(1).unwrap(), "two");
+        assert!(buf.has_final_newline());
+        assert!(
+            buf.lines()
+                .iter()
+                .all(|line| line.backing() == crate::LineBacking::Mmap)
+        );
+        let _ = fs::remove_file(&dos);
+
+        let mac = temp_file("mac");
+        fs::write(&mac, b"one\rtwo\r").unwrap();
+        let buf = Buffer::open(2, &mac).unwrap();
+        assert_eq!(buf.fileformat(), FileFormat::Mac);
+        assert_eq!(buf.line_str(0).unwrap(), "one");
+        assert_eq!(buf.line_str(1).unwrap(), "two");
+        assert!(buf.has_final_newline());
+        assert!(
+            buf.lines()
+                .iter()
+                .all(|line| line.text_points_into_shared())
+        );
+        let _ = fs::remove_file(&mac);
+
+        let bom = temp_file("bom");
+        fs::write(&bom, b"\xEF\xBB\xBFalpha\nbeta").unwrap();
+        let buf = Buffer::open(3, &bom).unwrap();
+        assert!(buf.is_bomb());
+        assert!(!buf.has_final_newline());
+        assert_eq!(buf.line_str(0).unwrap(), "alpha");
+        assert_eq!(buf.line_str(1).unwrap(), "beta");
+        assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Mmap);
+        let _ = fs::remove_file(&bom);
+    }
+
+    #[test]
+    fn many_short_lines_and_a_long_line_stay_mapped() {
+        let many = temp_file("many");
+        {
+            let mut out = std::io::BufWriter::new(File::create(&many).unwrap());
+            for i in 0..20_000u32 {
+                writeln!(out, "s{i:05}").unwrap();
+            }
+        }
+        let buf = Buffer::open(1, &many).unwrap();
+        assert_eq!(buf.line_count(), 20_000);
+        assert_eq!(buf.line_str(0).unwrap(), "s00000");
+        assert_eq!(buf.line_str(19_999).unwrap(), "s19999");
+        assert!(
+            buf.lines()
+                .iter()
+                .all(|line| line.backing() == crate::LineBacking::Mmap)
+        );
+        assert!(buf.lines()[0].shares_allocation_with(&buf.lines()[19_999]));
+        assert_eq!(
+            buf.mapped_file_len(),
+            Some(fs::metadata(&many).unwrap().len() as usize)
+        );
+        let _ = fs::remove_file(&many);
+
+        let long = temp_file("long");
+        let mut body = vec![b'x'; 256 * 1024];
+        body.extend_from_slice(b"END\n");
+        fs::write(&long, &body).unwrap();
+        let buf = Buffer::open(1, &long).unwrap();
+        assert_eq!(buf.line_count(), 1);
+        assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Mmap);
+        assert!(buf.lines()[0].text_points_into_shared());
+        assert!(buf.line_str(0).unwrap().ends_with("xxxEND"));
+        assert_eq!(buf.line_str(0).unwrap().len(), body.len() - 1);
+        assert_ne!(buf.lines()[0].backing(), crate::LineBacking::Owned);
+        let _ = fs::remove_file(&long);
+    }
+
+    #[test]
+    fn encrypted_file_is_not_mapped_but_lines_share_one_buffer() {
+        let path = temp_file("crypt");
+        let sealed = crypt::encrypt(b"alpha\nbeta\n", "secret", CryptMethod::Blowfish2);
+        fs::write(&path, sealed).unwrap();
+        let (buf, method) = Buffer::open_crypt(1, &path, "secret").unwrap();
+        assert_eq!(method, Some(CryptMethod::Blowfish2));
+        assert_eq!(buf.line_str(0).unwrap(), "alpha");
+        assert_eq!(buf.line_str(1).unwrap(), "beta");
+        assert!(buf.mapped_file_len().is_none());
+        assert!(
+            buf.lines()
+                .iter()
+                .all(|line| line.backing() == crate::LineBacking::Shared)
+        );
+        assert!(buf.lines()[0].shares_allocation_with(&buf.lines()[1]));
+        assert!(buf.lines()[0].text_points_into_shared());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn invalid_utf8_is_rejected_and_directory_is_an_error() {
+        let path = temp_file("badutf");
+        fs::write(&path, b"ok\n\xff\n").unwrap();
+        let err = Buffer::open(1, &path).unwrap_err();
+        assert_eq!(err.code, "E474");
+        let _ = fs::remove_file(&path);
+
+        let err = Buffer::open(1, &std::env::temp_dir()).unwrap_err();
+        assert_eq!(err.code, "E484");
+    }
+
+    #[test]
+    fn empty_regular_file_is_not_mapped() {
+        let path = temp_file("empty");
+        fs::write(&path, b"").unwrap();
+        let buf = Buffer::open(1, &path).unwrap();
+        assert!(buf.is_empty_buffer());
+        assert!(buf.mapped_file_len().is_none());
+        assert_eq!(buf.line_count(), 1);
+        assert_eq!(buf.line_str(0).unwrap(), "");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_files_use_the_read_fallback() {
+        let buf = Buffer::open(1, Path::new("/dev/null")).unwrap();
+        assert!(buf.is_empty_buffer());
+        assert!(buf.mapped_file_len().is_none());
+
+        let proc_path = Path::new("/proc/self/comm");
+        if proc_path.is_file() {
+            let buf = Buffer::open(1, proc_path).unwrap();
+            assert!(
+                buf.mapped_file_len().is_none(),
+                "procfs files report size 0 and must be read, not mapped"
+            );
+            assert!(!buf.line_str(0).unwrap().is_empty());
+        }
+
+        let fifo = temp_file("fifo");
+        let _ = fs::remove_file(&fifo);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let fifo_for_writer = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            fs::write(&fifo_for_writer, b"fifo-line\n").unwrap();
+        });
+        let buf = Buffer::open(1, &fifo).unwrap();
+        writer.join().unwrap();
+        assert_eq!(buf.line_str(0).unwrap(), "fifo-line");
+        assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Shared);
+        assert!(buf.lines()[0].text_points_into_shared());
+        assert!(buf.mapped_file_len().is_none());
+        let _ = fs::remove_file(&fifo);
     }
 }

@@ -22,6 +22,7 @@ rvim-term = { path = "../rvim-term" }
 rvim-termio = { path = "../rvim-termio" }
 
 [dev-dependencies]
+rvim-buffer = { path = "../rvim-buffer" }
 rvim-ex = { path = "../rvim-ex" }
 rvim-normal = { path = "../rvim-normal" }
 rvim-editor = { path = "../rvim-editor" }

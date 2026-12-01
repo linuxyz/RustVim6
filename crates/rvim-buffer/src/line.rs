@@ -1,17 +1,97 @@
-//! A single logical line. Text is shared via `Rc<str>` so copying a line (undo
-//! history, yank, whole-line duplication) is O(1) until mutation forces a clone.
+//! A single logical line.
+//!
+//! Lines opened from a file are byte ranges into one shared buffer: a
+//! read-only memory map for a regular unencrypted file, or one heap buffer
+//! when the file was read or decrypted. Editing a line replaces that range
+//! with its own `Rc<str>`. Copying a line (undo bookkeeping that still holds
+//! a `Line`, yank of the handle, duplication) clones the `Rc` and does not
+//! copy the text.
 
+use std::fmt;
 use std::rc::Rc;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where a line's bytes live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineBacking {
+    /// A subslice of a read-only file mapping.
+    Mmap,
+    /// A subslice of one shared heap buffer (read fallback, decrypted
+    /// plaintext, or `Buffer::from_text`).
+    Shared,
+    /// An individually allocated `Rc<str>`.
+    Owned,
+}
+
+/// Shared file bytes. The map variant is only constructed for a successful
+/// read-only mapping of a regular file.
+pub(crate) struct FileBytes {
+    inner: FileBytesInner,
+}
+
+enum FileBytesInner {
+    Mapped(memmap2::Mmap),
+    Owned(Vec<u8>),
+}
+
+impl FileBytes {
+    pub(crate) fn mapped(map: memmap2::Mmap) -> Self {
+        Self {
+            inner: FileBytesInner::Mapped(map),
+        }
+    }
+
+    pub(crate) fn owned(data: Vec<u8>) -> Self {
+        Self {
+            inner: FileBytesInner::Owned(data),
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match &self.inner {
+            FileBytesInner::Mapped(map) => map,
+            FileBytesInner::Owned(data) => data,
+        }
+    }
+
+    pub(crate) fn is_mapped(&self) -> bool {
+        matches!(self.inner, FileBytesInner::Mapped(_))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.as_bytes().len()
+    }
+
+    /// Hand the bytes to a caller that needs an owned buffer.
+    ///
+    /// A mapping is copied once here. The open path does not call this; it
+    /// keeps the map and indexes it.
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        match self.inner {
+            FileBytesInner::Owned(data) => data,
+            FileBytesInner::Mapped(map) => map.to_vec(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum LineStorage {
+    Shared {
+        bytes: Rc<FileBytes>,
+        start: usize,
+        end: usize,
+    },
+    Owned(Rc<str>),
+}
+
+#[derive(Clone)]
 pub struct Line {
-    text: Rc<str>,
+    storage: LineStorage,
 }
 
 impl Line {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
-            text: Rc::from(text.into().into_boxed_str()),
+            storage: LineStorage::Owned(Rc::from(text.into().into_boxed_str())),
         }
     }
 
@@ -19,31 +99,95 @@ impl Line {
         Self::new(String::new())
     }
 
+    /// A line whose text is `bytes[start..end]`, already known to be valid UTF-8.
+    pub(crate) fn shared(bytes: Rc<FileBytes>, start: usize, end: usize) -> Self {
+        debug_assert!(start <= end && end <= bytes.len());
+        Self {
+            storage: LineStorage::Shared { bytes, start, end },
+        }
+    }
+
+    pub fn backing(&self) -> LineBacking {
+        match &self.storage {
+            LineStorage::Owned(_) => LineBacking::Owned,
+            LineStorage::Shared { bytes, .. } => {
+                if bytes.is_mapped() {
+                    LineBacking::Mmap
+                } else {
+                    LineBacking::Shared
+                }
+            }
+        }
+    }
+
+    /// Length of the shared buffer this line indexes, when it has one.
+    pub fn shared_byte_len(&self) -> Option<usize> {
+        match &self.storage {
+            LineStorage::Shared { bytes, .. } => Some(bytes.len()),
+            LineStorage::Owned(_) => None,
+        }
+    }
+
+    /// True when `as_str()` is a pointer into the shared buffer, not a copy.
+    pub fn text_points_into_shared(&self) -> bool {
+        let LineStorage::Shared { bytes, start, end } = &self.storage else {
+            return false;
+        };
+        let shared = bytes.as_bytes();
+        if *start > *end || *end > shared.len() {
+            return false;
+        }
+        let slice = &shared[*start..*end];
+        let text = self.as_str();
+        std::ptr::eq(slice, text.as_bytes())
+    }
+
+    /// True when both lines reference the same allocation (one map, one heap
+    /// buffer, or one `Rc<str>`).
+    pub fn shares_allocation_with(&self, other: &Line) -> bool {
+        match (&self.storage, &other.storage) {
+            (LineStorage::Owned(left), LineStorage::Owned(right)) => Rc::ptr_eq(left, right),
+            (LineStorage::Shared { bytes: left, .. }, LineStorage::Shared { bytes: right, .. }) => {
+                Rc::ptr_eq(left, right)
+            }
+            _ => false,
+        }
+    }
+
     pub fn as_str(&self) -> &str {
-        &self.text
+        match &self.storage {
+            LineStorage::Owned(text) => text,
+            LineStorage::Shared { bytes, start, end } => {
+                let slice = &bytes.as_bytes()[*start..*end];
+                // Spans are split on ASCII line breaks inside bytes validated
+                // as UTF-8 when the buffer was built.
+                std::str::from_utf8(slice).expect("shared line span is valid UTF-8")
+            }
+        }
     }
 
     pub fn len_bytes(&self) -> usize {
-        self.text.len()
+        self.as_str().len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.as_str().is_empty()
     }
 
     pub fn char_count(&self) -> usize {
-        self.text.chars().count()
+        self.as_str().chars().count()
     }
 
     /// Byte offset of the last character, or 0 for an empty line.
     pub fn last_char_byte(&self) -> usize {
-        if self.text.is_empty() {
+        let text = self.as_str();
+        if text.is_empty() {
             0
         } else {
-            let mut idx = self.text.len();
+            let mut idx = text.len();
             loop {
                 idx -= 1;
-                if self.text.is_char_boundary(idx) {
+                if text.is_char_boundary(idx) {
                     return idx;
                 }
             }
@@ -63,6 +207,23 @@ impl From<&str> for Line {
     }
 }
 
+impl PartialEq for Line {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Line {}
+
+impl fmt::Debug for Line {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Line")
+            .field("text", &self.as_str())
+            .field("backing", &self.backing())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,7 +232,9 @@ mod tests {
     fn cow_sharing() {
         let a = Line::new("hello");
         let b = a.clone();
-        assert!(Rc::ptr_eq(&a.text, &b.text));
+        assert!(a.shares_allocation_with(&b));
+        assert_eq!(a.backing(), LineBacking::Owned);
+        assert!(!a.text_points_into_shared());
         assert_eq!(a.last_char_byte(), 4);
         assert_eq!(Line::empty().last_char_byte(), 0);
     }

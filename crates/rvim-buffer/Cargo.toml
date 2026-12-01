@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 rvim-core = { path = "../rvim-core" }
+memmap2 = "0.9"

@@ -100,20 +100,9 @@ impl Buffer {
     /// (fileio.c:1486-1493 "Remove BOM from the text" / `b_p_bomb = TRUE`).
     pub fn from_text(id: BufferId, text: &str) -> Self {
         let mut buf = Self::new(id);
-        let (bomb, text) = fileio::split_bom(text);
-        let (format, normalised, final_nl) = fileio::normalise_input(text);
-        buf.fileformat = format;
-        buf.final_newline = final_nl;
-        buf.bomb = bomb;
-        // A truly empty file leaves ML_EMPTY set; a file containing one line
-        // (even an empty one, i.e. just a newline) does not (memline.c
-        // ml_append clears the flag).
-        buf.ml_empty = text.is_empty();
-        let parsed = split_lines(&normalised);
-        buf.lines = parsed.iter().map(|(t, _)| Line::new(t.clone())).collect();
-        if buf.lines.is_empty() {
-            buf.lines.push(Line::empty());
-        }
+        // One copy of `text` into a shared buffer. Lines are ranges into that
+        // copy, not a `String`/`Rc<str>` each. The input is already UTF-8.
+        buf.adopt(fileio::prepare_from_str(text));
         buf
     }
 
@@ -128,12 +117,13 @@ impl Buffer {
         path: &Path,
         key: &str,
     ) -> VimResult<(Self, Option<crate::crypt::CryptMethod>)> {
-        match fileio::read_file_opt_crypt(path, key)? {
-            Some((raw, method)) => {
-                let mut buf = Self::from_text(id, &raw);
+        match fileio::load_file(path, key)? {
+            Some(loaded) => {
+                let mut buf = Self::new(id);
+                buf.adopt(fileio::prepare_text(loaded.bytes));
                 buf.name = Some(path.to_path_buf());
                 buf.changed = false;
-                Ok((buf, method))
+                Ok((buf, loaded.method))
             }
             None => {
                 // ENOENT is not an error: Vim starts a new, empty and
@@ -234,6 +224,29 @@ impl Buffer {
 
     pub fn set_final_newline(&mut self, v: bool) {
         self.final_newline = v;
+    }
+
+    /// Apply text prepared by the file loader. Does not touch the modified flag.
+    fn adopt(&mut self, prepared: fileio::PreparedText) {
+        self.fileformat = prepared.format;
+        self.final_newline = prepared.final_newline;
+        self.bomb = prepared.bomb;
+        self.ml_empty = prepared.ml_empty;
+        self.lines = prepared.lines;
+        if self.lines.is_empty() {
+            self.lines.push(Line::empty());
+        }
+    }
+
+    /// Byte length of the memory map backing this buffer, when one is in use.
+    pub fn mapped_file_len(&self) -> Option<usize> {
+        self.lines.iter().find_map(|line| {
+            if line.backing() == crate::LineBacking::Mmap {
+                line.shared_byte_len()
+            } else {
+                None
+            }
+        })
     }
 
     pub fn display_name(&self) -> String {
