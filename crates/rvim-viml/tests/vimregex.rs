@@ -633,3 +633,41 @@ fn newline_collections_and_anchors() {
     // \_s and friends still see a newline in line-oriented mode.
     assert_eq!(m(r"\_s*\_.", "a\nb"), Some((0, 1)));
 }
+
+// ------------------------------------------------- bounds and pathological input
+
+#[test]
+fn a_huge_repeat_count_does_not_match_a_short_string() {
+    assert_eq!(m(r"a\{99999999999\}", "a"), None);
+    assert_eq!(m(r"a\{99999999999\}", ""), None);
+    assert_eq!(m(r"a\{999999999999999999999\}", "a"), None);
+    let exact = "a".repeat(1000);
+    assert_eq!(m(r"a\{1000\}", &exact), Some((0, 1000)));
+    assert_eq!(m(r"a\{1000\}", &"a".repeat(999)), None);
+    assert_eq!(m(r"a\{1001\}", &exact), None);
+    // Stars stay unbounded; only a written maximum is capped.
+    assert_eq!(m("a*", &"a".repeat(1500)), Some((0, 1500)));
+    assert_eq!(m(r"a\{0,5000\}", &"a".repeat(1001)), Some((0, 1000)));
+}
+
+#[test]
+fn nested_counted_repeats_match_the_product() {
+    let text = "a".repeat(400);
+    assert_eq!(m(r"\(a\{20\}\)\{20\}", &text), Some((0, 400)));
+    assert_eq!(m(r"\(a\{20\}\)\{20\}", &"a".repeat(399)), None);
+    assert_eq!(m(r"\(\(ab\)\{2\}\)\{2\}", "abababab"), Some((0, 8)));
+}
+
+#[test]
+fn a_backreference_without_a_group_does_not_panic() {
+    assert_eq!(m(r"\1", "abc"), Some((0, 0)));
+    assert_eq!(m(r"\(a\)\?b\1", "b"), Some((0, 1)));
+}
+
+#[test]
+fn literal_search_finds_a_needle_in_a_long_line() {
+    let mut text = "a".repeat(20_000);
+    text.push_str("needle");
+    assert_eq!(m("needle", &text), Some((20_000, 20_006)));
+    assert_eq!(m("你", "aa你"), Some((2, 5)));
+}

@@ -322,7 +322,7 @@ fn file_perm(path: &Path) -> String {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() as u32;
+        let mode = meta.permissions().mode();
         let flags = ['r', 'w', 'x'];
         let mut out = String::with_capacity(9);
         for i in 0..9 {
