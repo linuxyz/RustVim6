@@ -173,7 +173,15 @@ impl Parser {
                         (20, false, text.to_string())
                     } else if text == "&&" {
                         (30, false, text.to_string())
-                    } else if text == "+" || text == "-" || text == "." || text == ".." {
+                    } else if text == "+"
+                        || text == "-"
+                        || text == "."
+                        || text == ".."
+                        || text == "<<"
+                        || text == ">>"
+                    {
+                        // `<<` and `>>` share the + level (eval5), looser than
+                        // `*` `/` `%` and tighter than comparisons.
                         (50, false, text.to_string())
                     } else if text == "*" || text == "/" || text == "%" {
                         (60, false, text.to_string())

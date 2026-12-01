@@ -177,6 +177,37 @@ fn line_keyword(text: &str) -> String {
     word
 }
 
+/// Drop the shared leading whitespace of a `trim` heredoc.
+///
+/// The width is a count of whitespace characters, and only whitespace is
+/// removed. Measuring the indent in bytes can land inside a multibyte space
+/// and panic on the slice.
+pub fn trim_heredoc_lines(content: &mut [String]) {
+    let indent = content
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.chars().take_while(|c| c.is_whitespace()).count())
+        .min()
+        .unwrap_or(0);
+    if indent == 0 {
+        return;
+    }
+    for line in content {
+        let mut chars = line.chars().peekable();
+        let mut skipped = 0usize;
+        while skipped < indent {
+            match chars.peek() {
+                Some(c) if c.is_whitespace() => {
+                    chars.next();
+                    skipped += 1;
+                }
+                _ => break,
+            }
+        }
+        *line = chars.collect();
+    }
+}
+
 /// Terminator word of a '=<< ... MARKER' line, if any.
 pub fn heredoc_marker(text: &str) -> Option<String> {
     let idx = find_outside_quotes(text, "=<<")?;
@@ -224,17 +255,7 @@ pub fn prepare_lines(raw: &[String], first_line: usize) -> VimResult<Vec<SourceL
                     ));
                 }
                 if trim {
-                    let indent = content
-                        .iter()
-                        .filter(|l| !l.trim().is_empty())
-                        .map(|l| l.len() - l.trim_start().len())
-                        .min()
-                        .unwrap_or(0);
-                    for line in &mut content {
-                        if line.len() >= indent {
-                            *line = line[indent..].to_string();
-                        }
-                    }
+                    trim_heredoc_lines(&mut content);
                 }
                 let items: Vec<String> = content
                     .iter()
@@ -379,7 +400,7 @@ fn ends_with_operator(text: &str) -> bool {
     let t = text.trim_end();
     const ENDS: &[&str] = &[
         ",", "(", "[", "{", "..", "&&", "||", "->", "+", "-", "*", "/", "%", "=", "?", ":", "..=",
-        "==", "!=", "=~", "!~", ">=", "<=", "=>",
+        "==", "!=", "=~", "!~", ">=", "<=", "<<", ">>", "=>",
     ];
     ENDS.iter().any(|op| t.ends_with(op))
 }
@@ -390,8 +411,8 @@ fn starts_with_operator(text: &str) -> bool {
         return false;
     }
     const STARTS: &[&str] = &[
-        "->", "..", "&&", "||", "==", "!=", "=~", "!~", ">=", "<=", "?", ")", "]", "}", ",", "+",
-        "-", "*", "/", "%", ".",
+        "->", "..", "<<", ">>", "&&", "||", "==", "!=", "=~", "!~", ">=", "<=", "?", ")", "]", "}",
+        ",", "+", "-", "*", "/", "%", ".",
     ];
     STARTS.iter().any(|op| text.starts_with(op))
 }
@@ -912,10 +933,9 @@ impl ExprParser {
                     "||" => (20, false, op),
                     "&&" => (30, false, op),
                     "==" | "!=" | ">" | ">=" | "<" | "<=" | "=~" | "!~" | "==#" | "==?" | "!=#"
-                    | "!=?" | ">=#" | ">=?" | "<=#" | "<=?" | "=~#" | "=~?" | "!~#" | "!~?" => {
-                        (40, false, op)
-                    }
-                    "+" | "-" | ".." => (50, false, op),
+                    | "!=?" | ">=#" | ">=?" | "<=#" | "<=?" | ">#" | ">?" | "<#" | "<?" | "=~#"
+                    | "=~?" | "!~#" | "!~?" => (40, false, op),
+                    "+" | "-" | ".." | "<<" | ">>" => (50, false, op),
                     "*" | "/" | "%" => (60, false, op),
                     _ => break,
                 },
@@ -2596,6 +2616,21 @@ mod tests {
         let lines = prepare_lines(&raw, 1).unwrap();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "var lines = ['one', 'two']");
+    }
+
+    #[test]
+    fn a_trimmed_heredoc_does_not_split_a_multibyte_space() {
+        // The old trim measured leading whitespace in bytes and sliced there.
+        // Two ASCII spaces are shorter than one ideographic space, so the
+        // slice landed in the middle of that character and panicked.
+        let raw = vec![
+            "var lines =<< trim END".to_string(),
+            "  a".to_string(),
+            "\u{3000}b".to_string(),
+            "END".to_string(),
+        ];
+        let lines = prepare_lines(&raw, 1).unwrap();
+        assert_eq!(lines[0].text, "var lines = [' a', 'b']");
     }
 
     #[test]

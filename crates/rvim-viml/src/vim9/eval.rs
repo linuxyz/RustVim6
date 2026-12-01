@@ -1962,6 +1962,9 @@ fn eval_binary_expr(
 }
 
 fn apply_binary(op: &str, left: Value, right: Value, line: usize) -> Result<Value, VimError> {
+    // `#` matches case, `?` ignores it. Vim9's unsuffixed operators match case;
+    // they do not consult 'ignorecase'.
+    let ignore_case = op.ends_with('?');
     let base = op.trim_end_matches(['#', '?']);
     match base {
         ".." => Ok(Value::String(format!(
@@ -1969,8 +1972,8 @@ fn apply_binary(op: &str, left: Value, right: Value, line: usize) -> Result<Valu
             vim9_string(&left),
             vim9_string(&right)
         ))),
-        "==" => Ok(Value::Bool(strict_equal(&left, &right))),
-        "!=" => Ok(Value::Bool(!strict_equal(&left, &right))),
+        "==" => Ok(Value::Bool(equal_with(&left, &right, ignore_case))),
+        "!=" => Ok(Value::Bool(!equal_with(&left, &right, ignore_case))),
         "is" => Ok(Value::Bool(identity_equal(&left, &right))),
         "isnot" => Ok(Value::Bool(!identity_equal(&left, &right))),
         "=~" | "!~" => {
@@ -1979,11 +1982,11 @@ fn apply_binary(op: &str, left: Value, right: Value, line: usize) -> Result<Valu
                 other => vim9_string(other),
             };
             let text = vim9_string(&left);
-            let hit = regex_mvp::is_match(&pattern, &text, base == "!~" && false);
+            let hit = regex_mvp::is_match(&pattern, &text, ignore_case);
             Ok(Value::Bool(if base == "=~" { hit } else { !hit }))
         }
         ">" | ">=" | "<" | "<=" => {
-            let ordering = compare_values(&left, &right)?;
+            let ordering = compare_values(&left, &right, ignore_case)?;
             Ok(Value::Bool(match base {
                 ">" => ordering > 0,
                 ">=" => ordering >= 0,
@@ -2036,13 +2039,15 @@ fn apply_binary(op: &str, left: Value, right: Value, line: usize) -> Result<Valu
                     if b == 0 {
                         return Err(VimError::new("E1154", "Divide by zero"));
                     }
-                    a / b
+                    // VARNUM_MIN / -1 does not fit. num_divide returns VARNUM_MAX
+                    // instead of panicking on the overflow.
+                    crate::eval::num_divide(a, b)
                 }
                 _ => {
                     if b == 0 {
                         return Err(VimError::new("E1154", "Divide by zero"));
                     }
-                    a % b
+                    crate::eval::num_modulus(a, b)
                 }
             };
             Ok(Value::Number(value))
@@ -2080,7 +2085,7 @@ fn integer(value: &Value, line: usize) -> Result<i64, VimError> {
     }
 }
 
-fn compare_values(left: &Value, right: &Value) -> Result<i64, VimError> {
+fn compare_values(left: &Value, right: &Value, ignore_case: bool) -> Result<i64, VimError> {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => Ok(match a.cmp(b) {
             std::cmp::Ordering::Less => -1,
@@ -2108,11 +2113,18 @@ fn compare_values(left: &Value, right: &Value) -> Result<i64, VimError> {
         } else {
             0
         }),
-        (Value::String(a), Value::String(b)) => Ok(match a.cmp(b) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        }),
+        (Value::String(a), Value::String(b)) => {
+            let (a, b) = if ignore_case {
+                (a.to_lowercase(), b.to_lowercase())
+            } else {
+                (a.clone(), b.clone())
+            };
+            Ok(match a.cmp(&b) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            })
+        }
         (Value::Bool(a), Value::Bool(b)) => Ok((i64::from(*a) - i64::from(*b)).signum()),
         _ => Err(VimError::new(
             "E1012",
@@ -2137,6 +2149,28 @@ fn identity_equal(left: &Value, right: &Value) -> bool {
         | (Value::String(_), Value::String(_))
         | (Value::Bool(_), Value::Bool(_)) => values_equal(left, right, 0),
         _ => false,
+    }
+}
+
+fn equal_with(left: &Value, right: &Value, ignore_case: bool) -> bool {
+    if !ignore_case {
+        return strict_equal(left, right);
+    }
+    match (left, right) {
+        (Value::String(a), Value::String(b)) => a.to_lowercase() == b.to_lowercase(),
+        (Value::List(a), Value::List(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| equal_with(x, y, true))
+        }
+        (Value::Dict(a), Value::Dict(b)) => {
+            let a = a.borrow();
+            let b = b.borrow();
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| equal_with(v, other, true)))
+        }
+        _ => strict_equal(left, right),
     }
 }
 

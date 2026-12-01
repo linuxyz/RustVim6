@@ -651,17 +651,7 @@ fn expand_heredocs(lines: &[String]) -> Vec<String> {
             continue;
         }
         if trim {
-            let indent = content
-                .iter()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| l.len() - l.trim_start().len())
-                .min()
-                .unwrap_or(0);
-            for text in &mut content {
-                if text.len() >= indent {
-                    *text = text[indent..].to_string();
-                }
-            }
+            rvim_viml::vim9::parser::trim_heredoc_lines(&mut content);
         }
         let items: Vec<String> = content
             .iter()
@@ -2744,5 +2734,11 @@ mod tests {
         let p = parse_line("execute 'let g:x =' 1 + 2", 1).unwrap();
         cmd_execute(&mut ed, &mut env, &mut state, &p).unwrap();
         assert_eq!(env.get_var("g:x").unwrap().to_number(), 3);
+    }
+
+    #[test]
+    fn a_trimmed_heredoc_does_not_split_a_multibyte_space() {
+        let (_ed, ctx) = exec_source("let g:lines =<< trim END\n  a\n\u{3000}b\nEND\n");
+        assert_eq!(var(&ctx, "g:lines").to_string_value(), "[' a', 'b']");
     }
 }
