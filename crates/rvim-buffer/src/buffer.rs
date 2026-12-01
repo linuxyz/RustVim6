@@ -1,6 +1,5 @@
 //! Buffer: one open document.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use rvim_core::text::{snap_byte, split_lines};
@@ -562,7 +561,7 @@ fn paths_same(left: &Path, right: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let (Ok(a), Ok(b)) = (fs::metadata(left), fs::metadata(right)) {
+        if let (Ok(a), Ok(b)) = (std::fs::metadata(left), std::fs::metadata(right)) {
             if a.dev() == b.dev() && a.ino() == b.ino() {
                 return true;
             }

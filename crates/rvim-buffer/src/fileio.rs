@@ -532,7 +532,7 @@ fn replace_file_w(dest: &Path, tmp: &Path) -> std::io::Result<()> {
     const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x0000_0002;
     const REPLACEFILE_IGNORE_ACL_ERRORS: u32 = 0x0000_0004;
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn ReplaceFileW(
             replaced: *const u16,
             replacement: *const u16,
