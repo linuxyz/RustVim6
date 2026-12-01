@@ -4,9 +4,10 @@
 //! a read-only memory map. Line breaks are indexed in place, so that path
 //! does not allocate a `Vec<u8>` of the contents, a second normalised copy, or
 //! an `Rc<str>` per line. Files at or under the floor, empty files, encrypted
-//! files, non-regular files (fifo, device, directory), and a failed mapping
-//! use a single `read` into one shared buffer and are indexed the same way.
-//! Encrypted files are decrypted into that one buffer first.
+//! files, non-regular files (fifo, device), and a failed mapping use a single
+//! `read` into one shared buffer and are indexed the same way. A directory is
+//! an error on every platform. Encrypted files are decrypted into that one
+//! buffer first.
 //!
 //! Copies that remain on purpose: saving serialises the buffer, `:read` still
 //! returns an owned `String`, and an edit copies the lines it touches (the
@@ -67,14 +68,26 @@ pub(crate) struct PreparedText {
 /// Open `path` for the buffer.
 ///
 /// `Ok(None)` means the file does not exist, which Vim treats as a new empty
-/// buffer rather than an error (fileio.c:500-512).
+/// buffer rather than an error (fileio.c:500-512). A directory is `E484` even
+/// when the platform reports it as not found.
 pub(crate) fn load_file(path: &Path, key: &str) -> VimResult<Option<LoadedFile>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
+        // Windows `CreateFile` on a directory fails with `ERROR_PATH_NOT_FOUND`,
+        // the same `ErrorKind` as a missing path. `is_dir` still sees it via
+        // file attributes, so a directory stays an error and a missing path
+        // stays a new buffer. Unix opens a directory successfully and rejects
+        // it from the metadata below.
+        Err(err) if err.kind() == ErrorKind::NotFound && path.is_dir() => {
+            return Err(directory_error(path));
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(open_error(path, &err)),
     };
     let meta = file.metadata().map_err(|err| open_error(path, &err))?;
+    if meta.is_dir() {
+        return Err(directory_error(path));
+    }
     let len = meta.len();
     // Map only a regular, unencrypted file above the floor. A zero-length map
     // fails on Linux, procfs files often report size 0 while still having
@@ -160,6 +173,13 @@ fn finish_load(path: &Path, key: &str, bytes: FileBytes) -> VimResult<LoadedFile
 
 fn open_error(path: &Path, err: &std::io::Error) -> VimError {
     VimError::new("E484", format!("Can't open file {}: {err}", path.display()))
+}
+
+fn directory_error(path: &Path) -> VimError {
+    VimError::new(
+        "E484",
+        format!("Can't open file {}: is a directory", path.display()),
+    )
 }
 
 fn ensure_utf8(path: &Path, bytes: &[u8]) -> VimResult<()> {
@@ -882,8 +902,16 @@ mod tests {
         assert_eq!(err.code, "E474");
         let _ = fs::remove_file(&path);
 
+        // Unix: open succeeds and the directory metadata is rejected.
+        // Windows: open fails with NotFound, and the path is still a directory.
         let err = Buffer::open(1, &std::env::temp_dir()).unwrap_err();
         assert_eq!(err.code, "E484");
+
+        let missing = temp_file("missing");
+        let _ = fs::remove_file(&missing);
+        let buf = Buffer::open(1, &missing).unwrap();
+        assert!(buf.is_empty_buffer());
+        assert_eq!(buf.name.as_deref(), Some(missing.as_path()));
     }
 
     #[test]

@@ -92,7 +92,7 @@ impl FileBytes {
             let Ok(meta) = std::fs::metadata(path) else {
                 return false;
             };
-            return meta.dev() == mapped.dev && meta.ino() == mapped.ino;
+            meta.dev() == mapped.dev && meta.ino() == mapped.ino
         }
         #[cfg(not(unix))]
         {
