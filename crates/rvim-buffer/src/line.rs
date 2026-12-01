@@ -22,44 +22,16 @@ pub enum LineBacking {
     Owned,
 }
 
-/// Identity of the file a mapping was taken from, so a later save can tell
-/// whether it is about to overwrite that same inode.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileIdentity {
-    dev: u64,
-    ino: u64,
-}
-
-impl FileIdentity {
-    pub(crate) fn of(meta: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Self {
-                dev: meta.dev(),
-                ino: meta.ino(),
-            }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            Self {
-                dev: u64::from(meta.volume_serial_number()),
-                ino: meta.file_index().unwrap_or(0),
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = meta;
-            Self { dev: 0, ino: 0 }
-        }
-    }
-}
-
 struct MappedFile {
+    /// Canonical path when the platform could resolve one.
     path: std::path::PathBuf,
-    identity: FileIdentity,
-    /// Length at map time. A shorter length on the same inode means the
+    /// Unix device and inode. Unused on other platforms, where `path` is the
+    /// identity (`volume_serial_number` / `file_index` are still unstable).
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    /// Length at map time. A shorter length on the same file means the
     /// mapping is no longer safe to read (SIGBUS / a stale view).
     len: u64,
 }
@@ -82,11 +54,21 @@ impl FileBytes {
         path: &std::path::Path,
         meta: &std::fs::Metadata,
     ) -> Self {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         Self {
             inner: FileBytesInner::Mapped(map),
             mapped: Some(MappedFile {
-                path: path.to_path_buf(),
-                identity: FileIdentity::of(meta),
+                path,
+                #[cfg(unix)]
+                dev: {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.dev()
+                },
+                #[cfg(unix)]
+                ino: {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.ino()
+                },
                 len: meta.len(),
             }),
         }
@@ -99,22 +81,31 @@ impl FileBytes {
         }
     }
 
-    /// The path still names this mapping's inode.
+    /// `path` is the file this mapping was taken from.
     pub(crate) fn same_file(&self, path: &std::path::Path) -> bool {
         let Some(mapped) = &self.mapped else {
             return false;
         };
-        let Ok(meta) = std::fs::metadata(path) else {
-            return false;
-        };
-        FileIdentity::of(&meta) == mapped.identity
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = std::fs::metadata(path) else {
+                return false;
+            };
+            return meta.dev() == mapped.dev && meta.ino() == mapped.ino;
+        }
+        #[cfg(not(unix))]
+        {
+            let here = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            here == mapped.path
+        }
     }
 
-    /// The mapped inode was truncated below the length we mapped.
+    /// The mapped file was truncated below the length we mapped.
     ///
     /// A missing path is not truncation: on Unix the inode stays readable
-    /// after unlink. A different inode is a replacement, and this mapping
-    /// still refers to the previous one.
+    /// after unlink. On Unix a different inode at that path is a replacement,
+    /// and this mapping still refers to the previous one.
     pub(crate) fn was_truncated(&self) -> bool {
         let Some(mapped) = &self.mapped else {
             return false;
@@ -125,7 +116,14 @@ impl FileBytes {
         let Ok(meta) = std::fs::metadata(&mapped.path) else {
             return false;
         };
-        FileIdentity::of(&meta) == mapped.identity && meta.len() < mapped.len
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != mapped.dev || meta.ino() != mapped.ino {
+                return false;
+            }
+        }
+        meta.len() < mapped.len
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
