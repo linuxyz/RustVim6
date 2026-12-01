@@ -14,7 +14,7 @@
 //! mapped file is undefined.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -365,13 +365,37 @@ pub fn read_file(path: &Path) -> VimResult<String> {
 /// default `'fixendofline'` behaviour applies — a file read without a trailing
 /// newline gains one when written back.
 pub fn write_file(path: &Path, buffer: &Buffer) -> VimResult<()> {
-    let body = serialize_buffer(buffer);
-    fs::write(path, body).map_err(|e| {
-        VimError::new(
-            "E212",
-            format!("Can't open file for writing: {}: {e}", path.display()),
-        )
-    })
+    let file = File::create(path).map_err(|err| write_error(path, &err))?;
+    let mut out = std::io::BufWriter::new(file);
+    write_buffer_contents(buffer, &mut out).map_err(|err| write_error(path, &err))?;
+    out.flush().map_err(|err| write_error(path, &err))
+}
+
+fn write_error(path: &Path, err: &std::io::Error) -> VimError {
+    VimError::new(
+        "E212",
+        format!("Can't open file for writing: {}: {err}", path.display()),
+    )
+}
+
+/// Stream the bytes `:write` stores (BOM + lines + EOLs) without a second
+/// full-buffer `Vec`. `Vec<u8>` implements `Write` and never fails here.
+fn write_buffer_contents(buffer: &Buffer, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    if buffer.is_bomb() {
+        out.write_all(&[0xEF, 0xBB, 0xBF])?;
+    }
+    if !buffer.is_empty_buffer() {
+        let format = buffer.fileformat();
+        for line in buffer.lines() {
+            out.write_all(line.as_str().as_bytes())?;
+            match format {
+                FileFormat::Unix => out.write_all(b"\n")?,
+                FileFormat::Dos => out.write_all(b"\r\n")?,
+                FileFormat::Mac => out.write_all(b"\r")?,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Write a file using Vim's encryption format.
@@ -391,23 +415,36 @@ pub fn write_file_crypt(
 }
 
 /// The exact bytes `:write` stores for `buffer` (BOM + lines + EOLs).
+///
+/// Encryption and callers that need the bytes in memory use this. A plain
+/// `:write` streams through [`write_file`] instead.
 pub fn serialize_buffer(buffer: &Buffer) -> Vec<u8> {
     let mut body = Vec::new();
-    if buffer.is_bomb() {
-        body.extend_from_slice(UTF8_BOM.to_string().as_bytes());
-    }
-    if !buffer.is_empty_buffer() {
-        let format = buffer.fileformat();
-        for line in buffer.lines() {
-            body.extend_from_slice(line.as_str().as_bytes());
-            match format {
-                FileFormat::Unix => body.push(b'\n'),
-                FileFormat::Dos => body.extend_from_slice(b"\r\n"),
-                FileFormat::Mac => body.push(b'\r'),
-            }
-        }
-    }
+    let _ = write_buffer_contents(buffer, &mut body);
     body
+}
+
+/// Logical lines of a file, for `:read`.
+///
+/// Uses the same open path as a buffer (mmap above the floor, one read
+/// otherwise, decrypt when required) and returns one `String` per line that
+/// will be inserted. An empty file yields an empty vector, not a blank line.
+/// `Ok(None)` means the file does not exist.
+pub fn read_logical_lines(path: &Path, key: &str) -> VimResult<Option<Vec<String>>> {
+    let Some(loaded) = load_file(path, key)? else {
+        return Ok(None);
+    };
+    let prepared = prepare_text(loaded.bytes);
+    if prepared.ml_empty {
+        return Ok(Some(Vec::new()));
+    }
+    Ok(Some(
+        prepared
+            .lines
+            .iter()
+            .map(|line| line.as_str().to_string())
+            .collect(),
+    ))
 }
 
 #[cfg(test)]
@@ -729,6 +766,31 @@ mod tests {
         }
         drop(buf);
         let _ = fs::remove_file(&above);
+    }
+
+    #[test]
+    fn read_logical_lines_splits_mac_and_dos_the_way_open_does() {
+        let mac = temp_file("macread");
+        fs::write(&mac, b"one\rtwo\r").unwrap();
+        assert_eq!(
+            read_logical_lines(&mac, "").unwrap().unwrap(),
+            vec!["one".to_string(), "two".to_string()]
+        );
+        let dos = temp_file("dosread");
+        fs::write(&dos, b"one\r\ntwo\r\n").unwrap();
+        assert_eq!(
+            read_logical_lines(&dos, "").unwrap().unwrap(),
+            vec!["one".to_string(), "two".to_string()]
+        );
+        let empty = temp_file("emptyread");
+        fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            read_logical_lines(&empty, "").unwrap().unwrap(),
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_file(&mac);
+        let _ = fs::remove_file(&dos);
+        let _ = fs::remove_file(&empty);
     }
 
     #[test]

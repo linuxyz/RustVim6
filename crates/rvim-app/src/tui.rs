@@ -5,7 +5,7 @@
 //! [`Key`]s and produces a [`Grid`], so the same code runs against a real
 //! terminal (via `rvim-termio`) and against a scripted key list in tests.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use rvim_core::{Pos, VimError, VimResult};
 use rvim_editor::maps::{Key, MapMode};
@@ -16,6 +16,7 @@ use rvim_term::pane::{
 };
 use rvim_term::{
     Color, Grid, Input, KeySource, Style, Theme, display_col, expand_cells, gutter_width,
+    visible_cells,
 };
 
 use crate::Session;
@@ -24,6 +25,27 @@ use crate::Session;
 type LineHighlights = Vec<(usize, usize, Style)>;
 /// Visible syntax spans, keyed by (buffer, line).
 type SyntaxMap = std::collections::HashMap<(i32, usize), LineHighlights>;
+
+/// Byte spans of one line, clipped to the window and stored as cell columns.
+fn window_spans(
+    raw: &str,
+    spans: &[(usize, usize, Style)],
+    tabstop: usize,
+    left: usize,
+    text_cols: usize,
+) -> LineHighlights {
+    spans
+        .iter()
+        .filter_map(|(start, end, style)| {
+            let from = display_col(raw, *start, tabstop).saturating_sub(left);
+            let to = display_col(raw, *end, tabstop)
+                .saturating_sub(left)
+                .min(text_cols);
+            let from = from.min(text_cols);
+            (to > from).then_some((from, to, *style))
+        })
+        .collect()
+}
 
 /// A two-key normal command waiting for its second key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1158,15 +1180,14 @@ impl Tui {
             // Never scroll past the point where the last line sits at the
             // bottom row (vim keeps '~' rows only below the buffer end).
             top = top.min(line_count.saturating_sub(text_rows));
-            let line = self
+            let cursor_cell = self
                 .session
                 .editor
                 .buffer(bufnr)
                 .ok()
                 .and_then(|b| b.line_str(cursor.line).ok())
-                .unwrap_or("")
-                .to_string();
-            let cursor_cell = display_col(&line, cursor.col, tabstop);
+                .map(|line| display_col(line, cursor.col, tabstop))
+                .unwrap_or(0);
             // 'sidescrolloff' is the horizontal counterpart of 'scrolloff'.
             let siso = self
                 .session
@@ -1360,6 +1381,8 @@ impl Tui {
         };
         let foldcolumn = self.foldcolumn_width(id);
         let (signcolumn, sign_text) = self.sign_column(id, bufnr, line_count);
+        let gutter = number_width + foldcolumn + signcolumn;
+        let text_cols = rect.cols.saturating_sub(gutter);
         let mut signs: Vec<String> = Vec::new();
         let mut foldcol: Vec<String> = Vec::new();
         let text_rows = rect.text_rows().max(1);
@@ -1397,7 +1420,7 @@ impl Tui {
                     cursor_row = Some(row);
                 }
                 foldcol.push(self.fold_column_text(id, line, foldcolumn));
-                signs.push(sign_text.get(line).cloned().unwrap_or_default());
+                signs.push(sign_text.get(&line).cloned().unwrap_or_default());
                 content.push(RowView::Fold {
                     start: line,
                     end,
@@ -1408,18 +1431,23 @@ impl Tui {
                 line = end + 1;
                 continue;
             }
-            let text = ed
+            let raw = ed
                 .buffer(bufnr)
                 .ok()
                 .and_then(|b| b.line_str(line).ok())
-                .unwrap_or("")
-                .to_string();
+                .unwrap_or("");
+            // Only the cells this window will draw. The rest of a long line is
+            // not copied into a String or a Vec<char>.
+            let text = visible_cells(raw, tabstop, win.left, text_cols);
+            let spans = syntax
+                .get(&(bufnr, line))
+                .map(|spans| window_spans(raw, spans, tabstop, win.left, text_cols))
+                .unwrap_or_default();
             if line == win.cursor.line {
                 cursor_row = Some(row);
             }
             foldcol.push(self.fold_column_text(id, line, foldcolumn));
-            signs.push(sign_text.get(line).cloned().unwrap_or_default());
-            let spans = syntax.get(&(bufnr, line)).cloned().unwrap_or_default();
+            signs.push(sign_text.get(&line).cloned().unwrap_or_default());
             content.push(RowView::Text { line, text });
             row_highlights.push(spans);
             row += 1;
@@ -1427,13 +1455,13 @@ impl Tui {
         }
 
         let cursor = if active {
-            let line = ed
+            let cell = ed
                 .buffer(bufnr)
                 .ok()
                 .and_then(|b| b.line_str(win.cursor.line).ok())
-                .unwrap_or("")
-                .to_string();
-            cursor_row.map(|row| (row, display_col(&line, win.cursor.col, tabstop)))
+                .map(|line| display_col(line, win.cursor.col, tabstop))
+                .unwrap_or(0);
+            cursor_row.map(|row| (row, cell))
         } else {
             None
         };
@@ -1534,14 +1562,19 @@ impl Tui {
         format!("{:>width$}", marker, width = width)
     }
 
-    /// The sign column of one window: (width, text per buffer line).
+    /// The sign column of one window: (width, sign text keyed by buffer line).
     ///
-    /// 'signcolumn' "auto" only reserves cells when the buffer has signs, which
-    /// is what vim does by default (optionstr.c).
-    fn sign_column(&self, id: WindowId, bufnr: i32, line_count: usize) -> (usize, Vec<String>) {
+    /// Only placed signs are stored. A buffer with no signs does not allocate
+    /// a slot per line. 'signcolumn' "auto" reserves cells only when the
+    /// buffer has signs (optionstr.c).
+    fn sign_column(
+        &self,
+        id: WindowId,
+        bufnr: i32,
+        line_count: usize,
+    ) -> (usize, HashMap<usize, String>) {
         let meta = &self.session.viml.state.meta;
-        let mut per_line = vec![String::new(); line_count];
-        let mut any = false;
+        let mut per_line = HashMap::new();
         for place in &meta.sign_places {
             if place.bufnr != bufnr as i64 {
                 continue;
@@ -1557,9 +1590,9 @@ impl Tui {
                 .and_then(|def| def.text.clone())
                 .or_else(|| Some(">".to_string()))
                 .unwrap_or_default();
-            per_line[line] = text.chars().take(2).collect();
-            any = true;
+            per_line.insert(line, text.chars().take(2).collect::<String>());
         }
+        let any = !per_line.is_empty();
         let mode = self
             .session
             .editor

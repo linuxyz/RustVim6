@@ -12,13 +12,17 @@
 //!   exist, and the command line / message row are the last one.
 
 use crate::grid::Grid;
-use crate::render::{Theme, display_col, expand_cells};
+use crate::render::{Theme, expand_cells, visible_cells};
 use crate::style::Style;
 
 /// One content row of a pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowView {
-    /// Buffer line `line` (zero-based) with its text.
+    /// Buffer line `line` (zero-based).
+    ///
+    /// `text` is the visible expanded cells for this window (tabs and controls
+    /// already turned into cells, horizontal scroll already applied) when the
+    /// TUI built the row. Pane tests that put plain text here use `left == 0`.
     Text { line: usize, text: String },
     /// A closed fold covering `start..=end` with its rendered summary line.
     Fold {
@@ -353,25 +357,25 @@ fn draw_pane(
             RowView::Filler(_) => theme.filler,
             RowView::Text { .. } => theme.text,
         };
-        let text = match entry {
-            RowView::Text { text, .. } => text.as_str(),
-            RowView::Fold { label, .. } => label.as_str(),
-            RowView::Filler(text) => text.as_str(),
-            RowView::Eob => "~",
+        // Buffer rows are already the visible expanded cells (see `Tui::pane_for`).
+        // Fold labels, fillers and `~` are short and still scrolled here.
+        let visible = match entry {
+            RowView::Text { text, .. } => text.clone(),
+            RowView::Fold { label, .. } => {
+                visible_cells(label, pane.tabstop, pane.left, text_width)
+            }
+            RowView::Filler(text) => visible_cells(text, pane.tabstop, pane.left, text_width),
+            RowView::Eob => visible_cells("~", pane.tabstop, pane.left, text_width),
         };
-        let cells = expand_cells(text, pane.tabstop);
-        if pane.left < cells.len() {
-            let visible: String = cells.iter().skip(pane.left).take(text_width).collect();
+        if !visible.is_empty() {
             grid.put(screen_row, pane.col + gutter, &visible, style);
         }
-        // Syntax labels sit on top of the plain text: later spans win.
+        // Syntax spans on a text row are window cell coordinates, not bytes.
         if let RowView::Text { .. } = entry {
             if let Some(spans) = pane.highlights.get(index) {
                 for (start, end, span_style) in spans {
-                    let from = display_col(text, *start, pane.tabstop);
-                    let to = display_col(text, *end, pane.tabstop);
-                    let from = from.saturating_sub(pane.left).min(text_width);
-                    let to = to.saturating_sub(pane.left).min(text_width);
+                    let from = (*start).min(text_width);
+                    let to = (*end).min(text_width);
                     if to > from {
                         grid.set_style(
                             screen_row,

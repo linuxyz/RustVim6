@@ -20,6 +20,7 @@ pub use grid::{Cell, Grid};
 pub use key::{Decoded, decode_keys, encode_keys};
 pub use render::{
     CmdlineView, ScreenModel, Theme, WildmenuView, display_col, expand_cells, gutter_width, render,
+    visible_cells,
 };
 pub use style::{Color, Style};
 pub use width::char_width;
