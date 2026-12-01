@@ -1,11 +1,12 @@
 //! File reading/writing and the unix/dos/mac line-ending model.
 //!
-//! A regular, unencrypted, non-empty file is opened with a read-only memory
-//! map. Line breaks are indexed in place, so the open path does not allocate
-//! a `Vec<u8>` of the contents, a second normalised copy, or an `Rc<str>` per
-//! line. Encrypted files are decrypted into one buffer and then indexed the
-//! same way. Empty files, non-regular files (fifo, device, directory), and a
-//! failed mapping use a single `read` into that shared buffer.
+//! A regular, unencrypted file larger than [`MMAP_SIZE_FLOOR`] is opened with
+//! a read-only memory map. Line breaks are indexed in place, so that path
+//! does not allocate a `Vec<u8>` of the contents, a second normalised copy, or
+//! an `Rc<str>` per line. Files at or under the floor, empty files, encrypted
+//! files, non-regular files (fifo, device, directory), and a failed mapping
+//! use a single `read` into one shared buffer and are indexed the same way.
+//! Encrypted files are decrypted into that one buffer first.
 //!
 //! Copies that remain on purpose: saving serialises the buffer, `:read` still
 //! returns an owned `String`, and an edit copies the lines it touches (the
@@ -13,7 +14,7 @@
 //! mapped file is undefined.
 
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -25,6 +26,12 @@ use crate::line::{FileBytes, Line};
 
 /// UTF-8 byte-order mark (`U+FEFF` encoded as EF BB BF).
 const UTF8_BOM: char = '\u{feff}';
+
+/// Size floor for memory-mapped opens.
+///
+/// A regular unencrypted file is mapped only when it is strictly larger than
+/// this. A file of this size or smaller is read once into a shared buffer.
+pub const MMAP_SIZE_FLOOR: u64 = 64 * 1024 * 1024;
 
 /// Split an optional leading UTF-8 BOM off the raw file text.
 ///
@@ -68,19 +75,52 @@ pub(crate) fn load_file(path: &Path, key: &str) -> VimResult<Option<LoadedFile>>
         Err(err) => return Err(open_error(path, &err)),
     };
     let meta = file.metadata().map_err(|err| open_error(path, &err))?;
-    // Regular files with a non-zero size are the case memory-mapping is for.
-    // A zero-length map fails on Linux, and procfs files often report size 0
-    // while still having bytes to read. Non-regular files (fifos, devices)
-    // are not mapped.
-    if meta.is_file() && meta.len() > 0 && meta.len() <= isize::MAX as u64 {
+    let len = meta.len();
+    // Map only a regular, unencrypted file above the floor. A zero-length map
+    // fails on Linux, procfs files often report size 0 while still having
+    // bytes to read, and non-regular files (fifos, devices) are not mapped.
+    // An encrypted body has to be copied out by the cipher anyway.
+    let try_map = meta.is_file()
+        && len > MMAP_SIZE_FLOOR
+        && len <= isize::MAX as u64
+        && !crypt_header_blocks_mmap(&mut file);
+    if try_map {
         if let Ok(map) = map_readonly(&file) {
             return Ok(Some(finish_load(path, key, FileBytes::mapped(map))?));
         }
+        // The magic peek rewinds. Do it again in case mapping moved nothing
+        // but a partial read did.
+        let _ = file.seek(SeekFrom::Start(0));
     }
     let mut data = Vec::new();
+    if meta.is_file() && len > 0 && len <= usize::MAX as u64 {
+        // One allocation for the single read. A later grow only happens if
+        // the file got larger after `metadata`.
+        data.try_reserve_exact(len as usize)
+            .map_err(|err| open_error(path, &std::io::Error::other(err)))?;
+    }
     file.read_to_end(&mut data)
         .map_err(|err| open_error(path, &err))?;
     Ok(Some(finish_load(path, key, FileBytes::owned(data))?))
+}
+
+/// True when the file starts with Vim's encryption magic.
+///
+/// The cursor is rewound to the start either way, so a following `read` sees
+/// the whole file. Mapping is skipped for these files.
+fn crypt_header_blocks_mmap(file: &mut File) -> bool {
+    let mut magic = [0u8; 9];
+    let mut filled = 0usize;
+    while filled < magic.len() {
+        match file.read(&mut magic[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = file.seek(SeekFrom::Start(0));
+    filled == magic.len() && &magic == b"VimCrypt~"
 }
 
 /// Map `file` read-only.
@@ -526,44 +566,52 @@ mod tests {
         std::env::temp_dir().join(format!("rvim_mmap_{label}_{}_{n}.txt", std::process::id()))
     }
 
-    #[test]
-    fn regular_file_is_mapped_and_edit_copies_only_that_line() {
-        let path = temp_file("edit");
-        fs::write(&path, b"alpha\nbeta\ngamma\n").unwrap();
-        let mut buf = Buffer::open(1, &path).unwrap();
-        assert_eq!(
-            buf.mapped_file_len(),
-            Some(fs::metadata(&path).unwrap().len() as usize)
-        );
+    fn assert_shared_read(buf: &Buffer, file_len: u64) {
+        assert!(buf.mapped_file_len().is_none());
         assert!(
             buf.lines()
                 .iter()
-                .all(|line| line.backing() == crate::LineBacking::Mmap)
+                .all(|line| line.backing() == crate::LineBacking::Shared),
+            "a file at or under the floor is one shared read, not a map or a string per line"
         );
         assert!(
             buf.lines()
                 .iter()
                 .all(|line| line.text_points_into_shared())
         );
+        assert_eq!(buf.lines()[0].shared_byte_len(), Some(file_len as usize));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_not_in_maps(path: &std::path::Path) {
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            !maps.contains(name),
+            "file {name} at or under the floor was mapped"
+        );
+    }
+
+    #[test]
+    fn small_file_is_read_once_and_edit_copies_only_that_line() {
+        let path = temp_file("edit");
+        fs::write(&path, b"alpha\nbeta\ngamma\n").unwrap();
+        let file_len = fs::metadata(&path).unwrap().len();
+        assert!(file_len <= MMAP_SIZE_FLOOR);
+        let mut buf = Buffer::open(1, &path).unwrap();
+        assert_shared_read(&buf, file_len);
         assert!(buf.lines()[0].shares_allocation_with(&buf.lines()[2]));
         assert_eq!(buf.line_str(0).unwrap(), "alpha");
         assert_eq!(buf.line_str(1).unwrap(), "beta");
         assert!(buf.has_final_newline());
         #[cfg(target_os = "linux")]
-        {
-            let maps = fs::read_to_string("/proc/self/maps").unwrap();
-            let name = path.file_name().unwrap().to_str().unwrap();
-            assert!(
-                maps.contains(name),
-                "mapped file {name} missing from /proc/self/maps"
-            );
-        }
+        assert_not_in_maps(&path);
 
         buf.set_line_text(1, "BETA".to_string()).unwrap();
         assert_eq!(buf.line_str(1).unwrap(), "BETA");
         assert_eq!(buf.lines()[1].backing(), crate::LineBacking::Owned);
-        assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Mmap);
-        assert_eq!(buf.lines()[2].backing(), crate::LineBacking::Mmap);
+        assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Shared);
+        assert_eq!(buf.lines()[2].backing(), crate::LineBacking::Shared);
         assert!(buf.lines()[0].shares_allocation_with(&buf.lines()[2]));
         assert!(buf.lines()[0].text_points_into_shared());
         assert!(!buf.lines()[1].text_points_into_shared());
@@ -571,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn dos_mac_and_bom_files_map_without_copying_lines() {
+    fn dos_mac_and_bom_files_share_one_read() {
         let dos = temp_file("dos");
         fs::write(&dos, b"one\r\ntwo\r\n").unwrap();
         let buf = Buffer::open(1, &dos).unwrap();
@@ -579,11 +627,7 @@ mod tests {
         assert_eq!(buf.line_str(0).unwrap(), "one");
         assert_eq!(buf.line_str(1).unwrap(), "two");
         assert!(buf.has_final_newline());
-        assert!(
-            buf.lines()
-                .iter()
-                .all(|line| line.backing() == crate::LineBacking::Mmap)
-        );
+        assert_shared_read(&buf, fs::metadata(&dos).unwrap().len());
         let _ = fs::remove_file(&dos);
 
         let mac = temp_file("mac");
@@ -593,11 +637,7 @@ mod tests {
         assert_eq!(buf.line_str(0).unwrap(), "one");
         assert_eq!(buf.line_str(1).unwrap(), "two");
         assert!(buf.has_final_newline());
-        assert!(
-            buf.lines()
-                .iter()
-                .all(|line| line.text_points_into_shared())
-        );
+        assert_shared_read(&buf, fs::metadata(&mac).unwrap().len());
         let _ = fs::remove_file(&mac);
 
         let bom = temp_file("bom");
@@ -607,12 +647,13 @@ mod tests {
         assert!(!buf.has_final_newline());
         assert_eq!(buf.line_str(0).unwrap(), "alpha");
         assert_eq!(buf.line_str(1).unwrap(), "beta");
-        assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Mmap);
+        assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Shared);
+        assert!(buf.mapped_file_len().is_none());
         let _ = fs::remove_file(&bom);
     }
 
     #[test]
-    fn many_short_lines_and_a_long_line_stay_mapped() {
+    fn many_short_lines_and_a_long_line_share_one_read() {
         let many = temp_file("many");
         {
             let mut out = std::io::BufWriter::new(File::create(&many).unwrap());
@@ -624,16 +665,10 @@ mod tests {
         assert_eq!(buf.line_count(), 20_000);
         assert_eq!(buf.line_str(0).unwrap(), "s00000");
         assert_eq!(buf.line_str(19_999).unwrap(), "s19999");
-        assert!(
-            buf.lines()
-                .iter()
-                .all(|line| line.backing() == crate::LineBacking::Mmap)
-        );
+        let file_len = fs::metadata(&many).unwrap().len();
+        assert!(file_len <= MMAP_SIZE_FLOOR);
+        assert_shared_read(&buf, file_len);
         assert!(buf.lines()[0].shares_allocation_with(&buf.lines()[19_999]));
-        assert_eq!(
-            buf.mapped_file_len(),
-            Some(fs::metadata(&many).unwrap().len() as usize)
-        );
         let _ = fs::remove_file(&many);
 
         let long = temp_file("long");
@@ -642,12 +677,58 @@ mod tests {
         fs::write(&long, &body).unwrap();
         let buf = Buffer::open(1, &long).unwrap();
         assert_eq!(buf.line_count(), 1);
-        assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Mmap);
-        assert!(buf.lines()[0].text_points_into_shared());
+        assert_shared_read(&buf, fs::metadata(&long).unwrap().len());
         assert!(buf.line_str(0).unwrap().ends_with("xxxEND"));
         assert_eq!(buf.line_str(0).unwrap().len(), body.len() - 1);
-        assert_ne!(buf.lines()[0].backing(), crate::LineBacking::Owned);
         let _ = fs::remove_file(&long);
+    }
+
+    fn write_sized(path: &std::path::Path, len: u64) {
+        let mut out = std::io::BufWriter::new(File::create(path).unwrap());
+        let chunk = [b'x'; 1024 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let take = std::cmp::min(left, chunk.len() as u64) as usize;
+            out.write_all(&chunk[..take]).unwrap();
+            left -= take as u64;
+        }
+        out.flush().unwrap();
+    }
+
+    #[test]
+    fn file_at_the_size_floor_is_read_and_just_above_is_mapped() {
+        let at = temp_file("floor");
+        write_sized(&at, MMAP_SIZE_FLOOR);
+        let buf = Buffer::open(1, &at).unwrap();
+        assert_eq!(fs::metadata(&at).unwrap().len(), MMAP_SIZE_FLOOR);
+        assert_shared_read(&buf, MMAP_SIZE_FLOOR);
+        assert_eq!(buf.line_count(), 1);
+        assert_eq!(buf.line_str(0).unwrap().len(), MMAP_SIZE_FLOOR as usize);
+        #[cfg(target_os = "linux")]
+        assert_not_in_maps(&at);
+        drop(buf);
+        let _ = fs::remove_file(&at);
+
+        let above = temp_file("above");
+        let above_len = MMAP_SIZE_FLOOR + 1;
+        write_sized(&above, above_len);
+        let buf = Buffer::open(2, &above).unwrap();
+        assert_eq!(buf.mapped_file_len(), Some(above_len as usize));
+        assert!(
+            buf.lines()
+                .iter()
+                .all(|line| line.backing() == crate::LineBacking::Mmap)
+        );
+        assert!(buf.lines()[0].text_points_into_shared());
+        assert_eq!(buf.line_str(0).unwrap().len(), above_len as usize);
+        #[cfg(target_os = "linux")]
+        {
+            let maps = fs::read_to_string("/proc/self/maps").unwrap();
+            let name = above.file_name().unwrap().to_str().unwrap();
+            assert!(maps.contains(name), "file above the floor was not mapped");
+        }
+        drop(buf);
+        let _ = fs::remove_file(&above);
     }
 
     #[test]

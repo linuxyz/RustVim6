@@ -1,11 +1,11 @@
 //! A single logical line.
 //!
 //! Lines opened from a file are byte ranges into one shared buffer: a
-//! read-only memory map for a regular unencrypted file, or one heap buffer
-//! when the file was read or decrypted. Editing a line replaces that range
-//! with its own `Rc<str>`. Copying a line (undo bookkeeping that still holds
-//! a `Line`, yank of the handle, duplication) clones the `Rc` and does not
-//! copy the text.
+//! read-only memory map for a regular unencrypted file above the size floor,
+//! or one heap buffer when the file was read or decrypted. Editing a line
+//! replaces that range with its own `Rc<str>`. Copying a line (undo
+//! bookkeeping that still holds a `Line`, yank of the handle, duplication)
+//! clones the `Rc` and does not copy the text.
 
 use std::fmt;
 use std::rc::Rc;

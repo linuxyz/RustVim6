@@ -5,11 +5,12 @@
 //! express every mutation, and file (de)serialisation for the unix/dos/mac
 //! file formats.
 //!
-//! Opening a regular unencrypted file memory-maps it and stores each line as
-//! a byte range into that map. A line is copied into its own `Rc<str>` only
-//! when it is edited (or when it was created in memory). Encrypted files,
-//! non-regular files, and mappings that fail fall back to a single read into
-//! one shared buffer, still without a `String` per line.
+//! A regular unencrypted file larger than [`MMAP_SIZE_FLOOR`] is memory-mapped
+//! and each line is a byte range into that map. Files at or under the floor,
+//! encrypted files, non-regular files, and mappings that fail are read once
+//! into one shared buffer, still without a `String` per line. A line is copied
+//! into its own `Rc<str>` only when it is edited (or when it was created in
+//! memory).
 
 pub mod blowfish_tables;
 pub mod buffer;
@@ -20,4 +21,5 @@ pub mod line;
 
 pub use buffer::{Buffer, BufferId, FileFormat};
 pub use edit::RangeEdit;
+pub use fileio::MMAP_SIZE_FLOOR;
 pub use line::{Line, LineBacking};

@@ -1,14 +1,14 @@
-//! Linux TUI coverage for memory-mapped file open.
+//! Linux TUI coverage for the file open path.
 //!
 //! These tests go through [`Session::open_file`] and [`Tui`] — the same open
-//! and grid path the non-`--gui` binary uses — and check that a regular file
-//! stays mapped, that painting and scrolling work, and that a small edit
-//! copies only the line that changed.
+//! and grid path the non-`--gui` binary uses. Files at or under
+//! [`MMAP_SIZE_FLOOR`] are one shared read. A file above that floor is mapped.
+//! Painting, scrolling, and a one-line edit are checked on both paths.
 //!
 //! Fixture sizes (also printed when the test runs):
-//! - `SHORT_LINE_COUNT` lines of `sNNNNNN`
-//! - one line of about `LONG_LINE_BYTES` ASCII bytes
-//! - one file of `LARGE_FILE_BYTES` (1 KiB records)
+//! - `SHORT_LINE_COUNT` lines of `sNNNNNN` (under the floor)
+//! - one line of about `LONG_LINE_BYTES` ASCII bytes (under the floor)
+//! - one file of `LARGE_FILE_BYTES` (1 KiB records, above the floor)
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use rvim_app::Session;
 use rvim_app::tui::Tui;
-use rvim_buffer::{Buffer, LineBacking};
+use rvim_buffer::{Buffer, LineBacking, MMAP_SIZE_FLOOR};
 use rvim_term::ScriptedKeys;
 
 const SHORT_LINE_COUNT: usize = 200_000;
@@ -117,6 +117,45 @@ fn open_measured(path: &Path) -> (Session, usize) {
     (session, delta)
 }
 
+fn assert_linux_not_mapped(path: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap();
+        assert!(
+            !maps.contains(name),
+            "file {name} at or under {MMAP_SIZE_FLOOR} bytes was mapped"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+    }
+}
+
+fn assert_shared_read(buf: &Buffer, file_len: u64) {
+    assert!(file_len <= MMAP_SIZE_FLOOR);
+    assert!(buf.mapped_file_len().is_none());
+    assert!(
+        buf.lines()
+            .iter()
+            .all(|line| line.backing() == LineBacking::Shared),
+        "every line should be a range in the single read, not a map or an owned string"
+    );
+    let check = [0, buf.line_count() / 2, buf.line_count() - 1];
+    for idx in check {
+        let line = &buf.lines()[idx];
+        assert!(
+            line.text_points_into_shared(),
+            "line {idx} text is not a pointer into the shared read"
+        );
+        assert_eq!(line.shared_byte_len(), Some(file_len as usize));
+    }
+    if buf.line_count() > 1 {
+        assert!(buf.lines()[0].shares_allocation_with(&buf.lines()[buf.line_count() - 1]));
+    }
+}
+
 fn assert_linux_map(path: &Path) {
     #[cfg(target_os = "linux")]
     {
@@ -166,11 +205,11 @@ fn tui_opens_many_short_lines_scrolls_and_edits_one() {
     }
     let file_len = std::fs::metadata(tmp.path()).unwrap().len();
     let (session, delta) = open_measured(tmp.path());
-    assert_mapped_view(session.editor.current_buffer(), file_len);
-    assert_linux_map(tmp.path());
+    assert_shared_read(session.editor.current_buffer(), file_len);
+    assert_linux_not_mapped(tmp.path());
     let index_bytes = std::mem::size_of::<rvim_buffer::Line>() * SHORT_LINE_COUNT;
     eprintln!(
-        "mmap short: lines={SHORT_LINE_COUNT} file_bytes={file_len} \
+        "read short: lines={SHORT_LINE_COUNT} file_bytes={file_len} \
          line_struct_bytes={index_bytes} alloc_during_open={delta}"
     );
 
@@ -197,14 +236,15 @@ fn tui_opens_many_short_lines_scrolls_and_edits_one() {
     let buf = tui.session.editor.current_buffer();
     assert_eq!(buf.lines()[0].backing(), LineBacking::Owned);
     assert_eq!(buf.line_str(0).unwrap(), "Zs000000");
-    assert_eq!(buf.lines()[1].backing(), LineBacking::Mmap);
+    assert_eq!(buf.lines()[1].backing(), LineBacking::Shared);
     assert!(buf.lines()[1].text_points_into_shared());
     assert_eq!(buf.line_str(1).unwrap(), "s000001");
     assert!(buf.lines()[1].shares_allocation_with(&buf.lines()[SHORT_LINE_COUNT - 1]));
     assert_eq!(
         buf.lines()[SHORT_LINE_COUNT - 1].backing(),
-        LineBacking::Mmap
+        LineBacking::Shared
     );
+    assert!(buf.mapped_file_len().is_none());
 }
 
 #[test]
@@ -228,22 +268,27 @@ fn tui_opens_a_very_long_line_and_scrolls_to_its_end() {
     {
         let buf = session.editor.current_buffer();
         assert_eq!(buf.line_count(), 1);
-        assert_mapped_view(buf, file_len);
+        assert_shared_read(buf, file_len);
         let text = buf.line_str(0).unwrap();
         assert!(text.starts_with("START-"));
         assert!(text.ends_with("-END"));
         assert_eq!(text.len(), file_len as usize - 1);
         assert!(buf.lines()[0].text_points_into_shared());
     }
-    assert_linux_map(tmp.path());
+    assert_linux_not_mapped(tmp.path());
     eprintln!(
-        "mmap long: file_bytes={file_len} line_bytes={} alloc_during_open={delta}",
+        "read long: file_bytes={file_len} line_bytes={} alloc_during_open={delta}",
         file_len - 1
     );
-    // A full extra copy of the line would allocate about `file_len` bytes.
-    // The map itself does not go through the global allocator.
+    // One read of the file, plus a small line index. A second full copy of
+    // the bytes would push the total past `file_len + file_len / 2`.
+    let file_len = file_len as usize;
     assert!(
-        delta < file_len as usize / 2,
+        delta >= file_len,
+        "the single read should allocate the file once, got {delta}"
+    );
+    assert!(
+        delta < file_len + file_len / 2,
         "opening the long line allocated {delta} bytes"
     );
 
@@ -281,6 +326,7 @@ fn tui_opens_a_large_file_scrolls_and_copy_on_write_edits() {
     write_large(tmp.path());
     let file_len = std::fs::metadata(tmp.path()).unwrap().len();
     assert_eq!(file_len, LARGE_FILE_BYTES as u64);
+    assert!(file_len > MMAP_SIZE_FLOOR);
 
     let (session, delta) = open_measured(tmp.path());
     let lines = session.editor.current_buffer().line_count();
