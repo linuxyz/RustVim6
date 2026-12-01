@@ -50,9 +50,6 @@ const MAX_GROUPS: usize = 64;
 const START_BUDGET: u64 = 100_000;
 const BUDGET_PER_CHAR: u64 = 20;
 const MAX_BUDGET: u64 = 2_000_000;
-/// Hard cap on outstanding backtracking alternatives. Each one clones the
-/// capture vector, so the cap stays small.
-const MAX_THREADS: usize = 8_192;
 /// How many compiled patterns to reuse. Syntax highlighting and `:s` search
 /// the same pattern once per line.
 const CACHE_CAP: usize = 48;
@@ -1524,11 +1521,12 @@ impl Matcher<'_> {
                 Inst::Zs => st.zs = st.pos,
                 Inst::Ze => st.ze = Some(st.pos),
                 Inst::Split(a, b) => {
-                    // Prune alternatives once the backtracking stack is
-                    // enormous; the step budget normally stops us first.
-                    if stack.len() < MAX_THREADS {
-                        stack.push((*b, st.clone()));
-                    }
+                    // Every alternative stays on the stack. Discarding one
+                    // once the stack is "full" drops the choice a long `a*`
+                    // needs in order to give a character back, and the match
+                    // becomes a miss. The step budget ends a search that
+                    // would otherwise run away.
+                    stack.push((*b, st.clone()));
                     next = *a;
                 }
                 Inst::Jmp(target) => next = *target,
@@ -2268,5 +2266,22 @@ mod tests {
         assert_eq!(hit.groups[0], Some((0, 1)));
         // \9 with no ninth group matches empty, like a group that did not run.
         assert_eq!(find(r"\(a\)\9", "a", false), Some((0, 1)));
+    }
+
+    #[test]
+    fn a_long_greedy_repeat_gives_characters_back() {
+        // One stack frame per `a` used to fill an 8192-frame cap and drop
+        // the choice that lets `ab` match, so this returned None.
+        let text = format!("{}b", "a".repeat(10_000));
+        assert_eq!(find("a*ab", &text, false), Some((0, text.len())));
+        let longer = format!("{}b", "a".repeat(50_000));
+        assert_eq!(find(".*b", &longer, false), Some((0, longer.len())));
+        // More than one character has to be given back.
+        let two = format!("{}ab", "a".repeat(10_000));
+        assert_eq!(find("a*aab", &two, false), Some((0, two.len())));
+        let captured = format!("{}b", "a".repeat(100));
+        let hit = find_captures(r"\(a\)*ab", &captured, false).unwrap();
+        assert_eq!((hit.start, hit.end), (0, captured.len()));
+        assert_eq!(hit.groups, vec![Some((98, 99))]);
     }
 }

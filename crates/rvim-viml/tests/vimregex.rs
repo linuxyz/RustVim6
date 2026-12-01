@@ -741,3 +741,13 @@ fn an_explosive_repeat_returns_without_matching() {
     let text = format!("{}b", "a".repeat(40));
     assert_eq!(m(r"a\+b", &text), Some((0, text.len())));
 }
+
+#[test]
+fn a_long_greedy_star_gives_one_character_back() {
+    let text = format!("{}b", "a".repeat(10_000));
+    assert_eq!(m("a*ab", &text), Some((0, text.len())));
+    let longer = format!("{}b", "a".repeat(50_000));
+    assert_eq!(m(".*b", &longer), Some((0, longer.len())));
+    let two = format!("{}ab", "a".repeat(10_000));
+    assert_eq!(m("a*aab", &two), Some((0, two.len())));
+}
