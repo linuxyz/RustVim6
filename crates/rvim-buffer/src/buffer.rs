@@ -399,8 +399,10 @@ impl Buffer {
         if self.readonly && !bang {
             return Err(VimError::read_only());
         }
+        self.write_note = None;
         self.prepare_overwrite(path)?;
-        fileio::write_file(path, self)?;
+        fileio::write_file(path, self).inspect_err(|_| self.write_note = None)?;
+        self.record_partial_write(path);
         self.name = Some(path.to_path_buf());
         self.changed = false;
         Ok(())
@@ -417,8 +419,11 @@ impl Buffer {
         if self.readonly && !bang {
             return Err(VimError::read_only());
         }
+        self.write_note = None;
         self.prepare_overwrite(path)?;
-        fileio::write_file_crypt(path, self, key, method)?;
+        fileio::write_file_crypt(path, self, key, method)
+            .inspect_err(|_| self.write_note = None)?;
+        self.record_partial_write(path);
         self.name = Some(path.to_path_buf());
         self.changed = false;
         Ok(())
@@ -442,15 +447,19 @@ impl Buffer {
         if self.abandon_truncated_mapping() && self.path_is_lost_file(path) {
             return Err(lost_mapping_error());
         }
-        if self.mapping_lost {
+        // The W10 note is recorded only after the write succeeds. Setting it
+        // here would survive a failed write and attach to a later save.
+        self.release_mapping_for_overwrite(path);
+        Ok(())
+    }
+
+    fn record_partial_write(&mut self, path: &Path) {
+        if self.mapping_lost && !self.path_is_lost_file(path) {
             self.write_note = Some(
                 "W10: Mapped file was truncated; unedited lines were dropped, writing the surviving text"
                     .to_string(),
             );
-            return Ok(());
         }
-        self.release_mapping_for_overwrite(path);
-        Ok(())
     }
 
     fn path_is_lost_file(&self, path: &Path) -> bool {

@@ -163,6 +163,20 @@ fn truncating_a_mapped_file_is_reported_instead_of_crashing() {
         err.is_err(),
         "saving after a truncated mapping must be refused"
     );
+    let missing_dir = path("missing-dir");
+    let bad = missing_dir.join("out.txt");
+    assert!(
+        tui.session.ex(&format!("w {}", bad.display())).is_err(),
+        "a save whose write fails"
+    );
+    assert!(
+        tui.session
+            .editor
+            .current_buffer_mut()
+            .take_write_note()
+            .is_none(),
+        "a failed save must not leave W10 for the next write"
+    );
     let other = path("trunc-other");
     tui.session
         .ex(&format!("w {}", other.display()))

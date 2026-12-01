@@ -461,15 +461,17 @@ fn apply_dest_metadata(tmp: &Path, dest: &Path) -> std::io::Result<()> {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
-    fs::set_permissions(tmp, meta.permissions())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, chown};
+        // chown clears setuid and setgid. Copy the owner first, then chmod
+        // the mode that was on the destination, including those bits.
         // A process that does not own the file cannot change the owner.
         let _ = chown(tmp, Some(meta.uid()), Some(meta.gid()));
-        #[cfg(target_os = "linux")]
-        copy_xattrs(dest, tmp);
     }
+    fs::set_permissions(tmp, meta.permissions())?;
+    #[cfg(target_os = "linux")]
+    copy_xattrs(dest, tmp);
     Ok(())
 }
 
@@ -1177,6 +1179,17 @@ mod tests {
         );
         assert_eq!(fs::read(&target).unwrap(), b"via-link\n");
         assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+
+        // chown clears setuid/setgid, so the mode has to be applied after it.
+        let special = temp_file("setuid");
+        fs::write(&special, b"old\n").unwrap();
+        let mut bits = fs::metadata(&special).unwrap().permissions();
+        bits.set_mode(0o4755);
+        fs::set_permissions(&special, bits).unwrap();
+        let mut special_buf = Buffer::from_text(2, "kept-bits");
+        special_buf.save(&special, false).unwrap();
+        assert_eq!(fs::metadata(&special).unwrap().mode() & 0o7777, 0o4755);
+        let _ = fs::remove_file(&special);
 
         let linked = temp_file("hard");
         fs::hard_link(&target, &linked).unwrap();
