@@ -25,6 +25,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Dependency allowlist
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/ci.ps1 -AllowlistOnly
+
       - name: Build release
         run: cargo build --release --locked
 
@@ -55,6 +59,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - name: Dependency allowlist
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/ci.ps1 -AllowlistOnly
 
       - name: Build release
         # Hosted runners may have an empty Cargo registry; allow locked dependencies to download.

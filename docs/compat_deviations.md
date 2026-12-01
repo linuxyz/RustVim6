@@ -164,7 +164,7 @@
 
 | 主题 | 修正 |
 |---|---|
-| CI 门禁 | 新增 `scripts/ci.ps1`：`cargo fmt --check` → `clippy -D warnings` → `test --offline` → `cargo tree` 零第三方依赖 → `coverage --check` → `smoke.ps1`，逐关失败即退出 |
+| CI 门禁 | `scripts/ci.ps1`：`cargo fetch --locked` → `fmt --check` → `clippy -D warnings` → `test --offline` → `cargo tree` 依赖白名单（`unicode-width`、`memmap2`、`libc`、`winapi`）→ `coverage --check` → `smoke.ps1`，逐关失败即退出 |
 | 工具链一致性 | `rustfmt.toml` edition 改为 2024（与 `Cargo.toml` 一致）；清理仓库根遗留临时文件；`.gitignore` 覆盖开发期 scratch 目录 |
 | 文档真实性 | PLAN 的黄金用例数（34）/冒烟场景数（23）/Ex 选项数（56）与测试布局；ARCH 的 `Line`/`Buffer`/`Editor`/`Pos` 字段、列语义（字节偏移）、changedtick 说明均改为与代码一致 |
 

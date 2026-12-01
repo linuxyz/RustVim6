@@ -168,6 +168,61 @@ pub fn expand_cells(text: &str, tabstop: usize) -> Vec<char> {
     cells
 }
 
+/// The screen cells of `text` in the half-open window `[skip, skip + take)`.
+///
+/// Same expansion as [`expand_cells`] (tabs, `^X`, wide-character continuations)
+/// but only the visible window is allocated. The scan still starts at column 0,
+/// because a tab's width depends on the column so far, and stops once the
+/// window is full. A horizontally scrolled multi-megabyte line therefore
+/// walks the skipped prefix without storing it.
+pub fn visible_cells(text: &str, tabstop: usize, skip: usize, take: usize) -> String {
+    if take == 0 {
+        return String::new();
+    }
+    let tabstop = tabstop.clamp(1, 1000);
+    let end = skip.saturating_add(take);
+    let mut col = 0usize;
+    let mut out = String::new();
+    let mut push_cell = |col: &mut usize, cell: char| {
+        if *col >= skip && *col < end {
+            out.push(cell);
+        }
+        *col += 1;
+    };
+    for ch in text.chars() {
+        if col >= end {
+            break;
+        }
+        match ch {
+            '\t' => {
+                let pad = tabstop - (col % tabstop);
+                for _ in 0..pad {
+                    push_cell(&mut col, ' ');
+                }
+            }
+            '\u{7f}' => {
+                push_cell(&mut col, '^');
+                push_cell(&mut col, '?');
+            }
+            c if (c as u32) < 0x20 => {
+                push_cell(&mut col, '^');
+                push_cell(&mut col, char::from(b'@' + c as u8));
+            }
+            c => {
+                let width = char_width(c);
+                if width == 0 {
+                    continue;
+                }
+                push_cell(&mut col, c);
+                for _ in 1..width {
+                    push_cell(&mut col, '\0');
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Byte column -> display cell column for line `text`.
 ///
 /// Tabs and control characters occupy more than one cell, so this expands the
@@ -206,8 +261,12 @@ pub fn render(model: &ScreenModel, cols: usize, rows: usize, theme: &Theme) -> G
         if line_index < model.lines.len() {
             // Screen cells, not buffer bytes: tabs become spaces up to
             // 'tabstop' and control characters become ^X.
-            let cells = expand_cells(&model.lines[line_index], model.tabstop);
-            let visible: String = cells.iter().skip(model.left).take(text_cols).collect();
+            let visible = visible_cells(
+                &model.lines[line_index],
+                model.tabstop,
+                model.left,
+                text_cols,
+            );
             grid.put(screen_row, gutter, &visible, theme.text);
         } else if model.show_eob && line_index >= model.lines.len() {
             grid.put(screen_row, gutter, "~", theme.eob);
@@ -476,6 +535,25 @@ mod tests {
         assert_eq!(expand_cells("\u{0}", 8), vec!['^', '@']);
         // A newline inside a message is a control character too, not a row break.
         assert_eq!(expand_cells("a\nb", 8), vec!['a', '^', 'J', 'b']);
+    }
+
+    #[test]
+    fn visible_window_matches_expand_then_clip() {
+        let samples = ["", "abc", "\tabc", "a\tb", "漢x", "\u{1}x", "a\nb", "é"];
+        for text in samples {
+            let full: String = expand_cells(text, 8).into_iter().collect();
+            assert_eq!(visible_cells(text, 8, 0, full.len()), full, "{text:?}");
+            assert_eq!(
+                visible_cells(text, 8, 2, 3),
+                full.chars().skip(2).take(3).collect::<String>(),
+                "{text:?}"
+            );
+        }
+        // A long line must not need the clipped-away cells to be stored.
+        let long = "y".repeat(100_000);
+        let window = visible_cells(&long, 8, 90_000, 40);
+        assert_eq!(window.len(), 40);
+        assert!(window.chars().all(|ch| ch == 'y'));
     }
 
     #[test]

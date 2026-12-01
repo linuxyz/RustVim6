@@ -1,5 +1,5 @@
 # RustVim workspace — Vim rewrite in Rust (reference: vim/vim v8.2.5172)
-# Editor core is std-only plus unicode-width; the Windows GUI uses winapi 0.3.
+# Editor core is std plus unicode-width and memmap2; the Windows GUI uses winapi 0.3.
 # The M8 encryption/compression code is self-contained (see docs/PLAN.md).
 [workspace]
 resolver = "2"
@@ -27,7 +27,7 @@ version = "1.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Vim"
-description = "A Vim-compatible editor written in Rust (std-only core)"
+description = "A Vim-compatible editor written in Rust"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

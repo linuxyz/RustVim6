@@ -114,7 +114,12 @@ pub fn encrypt(plain: &[u8], key: &str, method: CryptMethod) -> Vec<u8> {
 }
 
 /// Decrypt a Vim-encrypted byte stream.  Files without a recognised magic are
-/// returned unchanged with `None`.
+/// returned unchanged with `None` (that plaintext path copies `data`).
+///
+/// Buffer open does not call this for plaintext files. Those are memory-mapped
+/// when they are larger than [`MMAP_SIZE_FLOOR`](crate::MMAP_SIZE_FLOOR) and
+/// otherwise read once. Encrypted files still decrypt into one owned buffer
+/// here, which the loader then indexes without a further per-line copy.
 pub fn decrypt_if_needed(data: &[u8], key: &str) -> VimResult<(Vec<u8>, Option<CryptMethod>)> {
     let Some(method) = CryptMethod::from_magic(data) else {
         if data.starts_with(b"VimCrypt~") {

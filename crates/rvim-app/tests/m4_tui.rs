@@ -64,6 +64,88 @@ fn number_option_adds_a_gutter() {
     assert_eq!(rows[1], "2 beta");
 }
 
+/// Visual highlight on the current row must follow absolute display columns
+/// minus the horizontal scroll, and the glyphs must be the file's own.
+fn assert_selection_matches_display(tui: &mut Tui, text: &str, cols: usize, rows: usize) {
+    let grid = tui.grid(cols, rows);
+    let left = tui.session.editor.windows.current().left;
+    let cursor = tui.session.editor.cursor().col;
+    let anchor = tui
+        .session
+        .editor
+        .visual
+        .expect("visual selection")
+        .anchor
+        .col;
+    let lo = cursor.min(anchor);
+    let hi = cursor.max(anchor);
+    assert!(left > 0, "window should be scrolled");
+    assert!(
+        lo > left,
+        "the selection should sit inside the scrolled window"
+    );
+    let chars: Vec<char> = text.chars().collect();
+    let row = grid.row_text(0);
+    assert!(
+        row.starts_with(&chars[left..].iter().collect::<String>()),
+        "visible text shifted: {row:?} left={left}"
+    );
+    for col in 0..cols {
+        let display = left + col;
+        let cell = grid.cell(0, col).unwrap();
+        let selected = (lo..=hi).contains(&display);
+        assert_eq!(
+            cell.style.reverse, selected,
+            "display col {display} (window {col}, {:?}) selected={selected} left={left}",
+            cell.ch
+        );
+    }
+}
+
+#[test]
+fn scrolled_visual_selection_stays_on_the_visible_cells() {
+    let text = "0123456789ABCDEFGHIJ";
+    let session = open(&[text, "x"]);
+    let mut tui = Tui::new(session);
+    screen(&mut tui, "$", 10, 6);
+    assert!(
+        tui.session.editor.windows.current().left > 0,
+        "the long line should scroll sideways"
+    );
+
+    screen(&mut tui, "vhhh", 10, 6);
+    assert_selection_matches_display(&mut tui, text, 10, 6);
+
+    screen(&mut tui, "<Esc>$<C-V>h", 10, 6);
+    assert_selection_matches_display(&mut tui, text, 10, 6);
+
+    // The short line's only character is display column 0. After scrolling
+    // the long line, that selection is entirely to the left of the window
+    // and must not light up window column 0. A real column-0 selection with
+    // no scroll still highlights its cell.
+    screen(&mut tui, "<Esc>jvk$", 10, 6);
+    let grid = tui.grid(10, 6);
+    let left = tui.session.editor.windows.current().left;
+    assert!(left > 0);
+    let second = grid.row_text(1);
+    for col in 0..10 {
+        if let Some(cell) = grid.cell(1, col) {
+            assert!(
+                !cell.style.reverse,
+                "phantom selection on the short line at window col {col} ({second:?})"
+            );
+        }
+    }
+    screen(&mut tui, "<Esc>0v", 10, 6);
+    let grid = tui.grid(10, 6);
+    assert_eq!(tui.session.editor.windows.current().left, 0);
+    assert!(
+        grid.cell(0, 0).unwrap().style.reverse,
+        "a one-cell selection at display column 0 must highlight that cell"
+    );
+    assert!(!grid.cell(0, 1).unwrap().style.reverse);
+}
+
 #[test]
 fn long_lines_scroll_horizontally_to_keep_the_cursor_visible() {
     let text = "0123456789abcdefghij";

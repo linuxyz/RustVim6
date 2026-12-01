@@ -1,7 +1,7 @@
 # RustVim 架构设计（ARCH）
 
 > 目标：用 Rust 重写 Vim，行为参照 [vim/vim `v8.2.5172`](https://github.com/vim/vim/tree/v8.2.5172)（Vim 8.2，patch 5172）。
-> 设计约束：**编辑器核心以 Rust 标准库为主**，仅用 `unicode-width` 计算 CJK 显示宽度；Windows GUI 平台层使用 `winapi` 0.3 绑定（Direct2D/DirectWrite）。
+> 设计约束：**编辑器核心以 Rust 标准库为主**，用 `unicode-width` 计算 CJK 显示宽度，用 `memmap2`（Unix 上依赖 `libc`）映射大于 64 MiB 的普通文件；Windows GUI 平台层使用 `winapi` 0.3 绑定（Direct2D/DirectWrite）。
 > 平台优先 Windows（当前开发机），同时保持类 Unix 可移植性；通过分层架构保证 **Vim Runtime 兼容**可逐步达成。
 
 ---

@@ -1290,11 +1290,9 @@ fn cmd_read(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
     }
     let key = ed.options.str_or("key", "");
     let path = PathBuf::from(p.args.trim());
-    let text = rvim_buffer::fileio::read_file_opt_crypt(&path, &key)
+    let lines = rvim_buffer::fileio::read_logical_lines(&path, &key)
         .map_err(|e| VimError::new(e.code, e.message))?
-        .map(|(text, _)| text)
         .ok_or_else(|| VimError::new("E484", format!("Can't open file {}", p.args)))?;
-    let lines: Vec<String> = text.lines().map(str::to_string).collect();
     let (_, e) = resolve_range(ed, &p.range, false)?;
     // ":read" inserts *after* the addressed line; with a range the last address
     // is used (ex_docmd.c:7369/7401 readfile(..., eap->line2, ...)).

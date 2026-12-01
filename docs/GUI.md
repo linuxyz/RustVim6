@@ -7,9 +7,9 @@ GUI. The console/TUI remains the default when a terminal is attached.
 ## Requirements
 
 - Windows 10 or newer (Direct2D, DirectWrite, `GetDpiForWindow`).
-- The GUI platform layer uses the `winapi` 0.3 crate. The editor core and the
-  Linux build remain std-only; the dependency is target-gated in
-  `crates/rvim-gui/Cargo.toml`.
+- The GUI platform layer uses the `winapi` 0.3 crate, target-gated in
+  `crates/rvim-gui/Cargo.toml`. The editor core also uses `unicode-width`
+  and `memmap2` on every platform.
 
 ## Rendering
 

@@ -12,13 +12,17 @@
 //!   exist, and the command line / message row are the last one.
 
 use crate::grid::Grid;
-use crate::render::{Theme, display_col, expand_cells};
+use crate::render::{Theme, expand_cells, visible_cells};
 use crate::style::Style;
 
 /// One content row of a pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowView {
-    /// Buffer line `line` (zero-based) with its text.
+    /// Buffer line `line` (zero-based).
+    ///
+    /// `text` is the visible expanded cells for this window (tabs and controls
+    /// already turned into cells, horizontal scroll already applied) when the
+    /// TUI built the row. Pane tests that put plain text here use `left == 0`.
     Text { line: usize, text: String },
     /// A closed fold covering `start..=end` with its rendered summary line.
     Fold {
@@ -42,7 +46,11 @@ impl RowView {
     }
 }
 
-/// The visual selection to highlight, in *pane* row/column cells.
+/// The visual selection to highlight.
+///
+/// Rows are pane content rows. Columns are absolute display cells (the same
+/// coordinate as the cursor), not yet shifted by horizontal scroll.
+/// [`draw_pane`] subtracts `pane.left` when painting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SelectionView {
     pub start_row: usize,
@@ -88,10 +96,12 @@ pub struct PaneView {
     pub selection: Option<SelectionView>,
     /// True for the current window: reverse-video status line and the cursor.
     pub active: bool,
-    /// Syntax spans per content row: (start byte, end byte, style).
+    /// Syntax spans per content row: (start cell, end cell, style).
     ///
-    /// Rows are matched to `content` by index; later spans override earlier
-    /// ones (that is how a contained syntax item wins over its region).
+    /// Coordinates are columns in the already-scrolled window, not byte
+    /// offsets into the buffer line. `Tui` converts byte spans with
+    /// `display_col` and subtracts `pane.left` before storing them. Rows are
+    /// matched to `content` by index; later spans override earlier ones.
     pub highlights: Vec<Vec<(usize, usize, Style)>>,
 }
 
@@ -353,25 +363,25 @@ fn draw_pane(
             RowView::Filler(_) => theme.filler,
             RowView::Text { .. } => theme.text,
         };
-        let text = match entry {
-            RowView::Text { text, .. } => text.as_str(),
-            RowView::Fold { label, .. } => label.as_str(),
-            RowView::Filler(text) => text.as_str(),
-            RowView::Eob => "~",
+        // Buffer rows are already the visible expanded cells (see `Tui::pane_for`).
+        // Fold labels, fillers and `~` are short and still scrolled here.
+        let visible = match entry {
+            RowView::Text { text, .. } => text.clone(),
+            RowView::Fold { label, .. } => {
+                visible_cells(label, pane.tabstop, pane.left, text_width)
+            }
+            RowView::Filler(text) => visible_cells(text, pane.tabstop, pane.left, text_width),
+            RowView::Eob => visible_cells("~", pane.tabstop, pane.left, text_width),
         };
-        let cells = expand_cells(text, pane.tabstop);
-        if pane.left < cells.len() {
-            let visible: String = cells.iter().skip(pane.left).take(text_width).collect();
+        if !visible.is_empty() {
             grid.put(screen_row, pane.col + gutter, &visible, style);
         }
-        // Syntax labels sit on top of the plain text: later spans win.
+        // Syntax spans on a text row are window cell coordinates, not bytes.
         if let RowView::Text { .. } = entry {
             if let Some(spans) = pane.highlights.get(index) {
                 for (start, end, span_style) in spans {
-                    let from = display_col(text, *start, pane.tabstop);
-                    let to = display_col(text, *end, pane.tabstop);
-                    let from = from.saturating_sub(pane.left).min(text_width);
-                    let to = to.saturating_sub(pane.left).min(text_width);
+                    let from = (*start).min(text_width);
+                    let to = (*end).min(text_width);
                     if to > from {
                         grid.set_style(
                             screen_row,
@@ -386,6 +396,9 @@ fn draw_pane(
     }
 
     // ---- visual selection ------------------------------------------------
+    // Columns are absolute display cells. The text row is already the visible
+    // window, so subtract `pane.left` and drop a range that misses the window.
+    // `saturating_sub` alone would turn "entirely to the left" into column 0.
     if let Some(sel) = pane.selection {
         let style = theme.selection;
         let (first_row, last_row) = if sel.start_row <= sel.end_row {
@@ -393,23 +406,34 @@ fn draw_pane(
         } else {
             (sel.end_row, sel.start_row)
         };
+        let left = pane.left;
         for index in first_row..=last_row.min(text_rows.saturating_sub(1)) {
             let screen_row = row + index;
-            let (from, to) = if sel.block || first_row == last_row {
-                (
+            let span = if sel.block || first_row == last_row {
+                selection_window(
                     sel.start_col.min(sel.end_col),
                     sel.start_col.max(sel.end_col),
+                    left,
+                    text_width,
                 )
             } else if index == sel.start_row {
-                (sel.start_col, text_width.saturating_sub(1))
+                // First line of a character-wise selection runs through EOL.
+                selection_window(sel.start_col, usize::MAX, left, text_width)
             } else if index == sel.end_row {
-                (0, sel.end_col)
+                selection_window(0, sel.end_col, left, text_width)
             } else {
-                (0, text_width.saturating_sub(1))
+                selection_window(0, usize::MAX, left, text_width)
             };
-            let start = pane.col + gutter + from.min(text_width);
-            let end = pane.col + gutter + to.min(text_width.saturating_sub(1));
-            for col in start..=end.min(cols.saturating_sub(1)) {
+            let Some((from, to)) = span else {
+                continue;
+            };
+            let start = pane.col + gutter + from;
+            let end = pane.col + gutter + to;
+            let limit = cols.saturating_sub(1);
+            if start > limit {
+                continue;
+            }
+            for col in start..=end.min(limit) {
                 if let Some(cell) = grid.cell(screen_row, col).copied() {
                     grid.put(screen_row, col, &cell.ch.to_string(), style);
                 }
@@ -441,6 +465,26 @@ fn draw_pane(
             _ => grid.set_cursor(None),
         }
     }
+}
+
+/// Inclusive absolute display columns that fall inside the visible window,
+/// as window columns. `None` when the range does not meet the window.
+fn selection_window(
+    abs_lo: usize,
+    abs_hi: usize,
+    left: usize,
+    text_width: usize,
+) -> Option<(usize, usize)> {
+    if text_width == 0 {
+        return None;
+    }
+    let win_last = left.saturating_add(text_width - 1);
+    let lo = abs_lo.max(left);
+    let hi = abs_hi.min(win_last);
+    if lo > hi {
+        return None;
+    }
+    Some((lo - left, hi - left))
 }
 
 /// Fill one horizontal segment of a row without touching the neighbouring
@@ -590,6 +634,105 @@ mod tests {
         assert_eq!(grid.cell(0, 1).unwrap().style, Theme::default().selection);
         assert_eq!(grid.cell(0, 3).unwrap().style, Theme::default().selection);
         assert_ne!(grid.cell(0, 4).unwrap().style, Theme::default().selection);
+    }
+
+    #[test]
+    fn scrolled_selection_highlights_the_visible_intersection() {
+        // Text is the already-scrolled window (display columns 10..20).
+        let mut pane = text_pane(0, 4, 12);
+        pane.left = 10;
+        pane.content = vec![RowView::Text {
+            line: 0,
+            text: "ABCDEFGHIJ".to_string(),
+        }];
+        pane.selection = Some(SelectionView {
+            start_row: 0,
+            start_col: 12,
+            end_row: 0,
+            end_col: 14,
+            block: false,
+        });
+        let grid = render_layout(
+            &ScreenLayout {
+                panes: vec![pane],
+                tabstop: 8,
+                ..Default::default()
+            },
+            12,
+            5,
+            &Theme::default(),
+        );
+        let selected = Theme::default().selection;
+        // Window columns: 0=A(10) 1=B(11) 2=C(12) 3=D(13) 4=E(14) 5=F(15).
+        assert_ne!(grid.cell(0, 0).unwrap().style, selected);
+        assert_ne!(grid.cell(0, 1).unwrap().style, selected);
+        assert_eq!(grid.cell(0, 2).unwrap().style, selected);
+        assert_eq!(grid.cell(0, 4).unwrap().style, selected);
+        assert_ne!(grid.cell(0, 5).unwrap().style, selected);
+    }
+
+    #[test]
+    fn selection_entirely_left_of_the_window_does_not_paint_column_zero() {
+        let mut pane = text_pane(0, 4, 12);
+        pane.left = 10;
+        pane.content = vec![RowView::Text {
+            line: 0,
+            text: "ABCDEFGHIJ".to_string(),
+        }];
+        pane.selection = Some(SelectionView {
+            start_row: 0,
+            start_col: 1,
+            end_row: 0,
+            end_col: 3,
+            block: false,
+        });
+        let grid = render_layout(
+            &ScreenLayout {
+                panes: vec![pane],
+                tabstop: 8,
+                ..Default::default()
+            },
+            12,
+            5,
+            &Theme::default(),
+        );
+        let selected = Theme::default().selection;
+        for col in 0..10 {
+            assert_ne!(
+                grid.cell(0, col).unwrap().style,
+                selected,
+                "column {col} must stay unselected"
+            );
+        }
+    }
+
+    #[test]
+    fn one_cell_selection_at_display_column_zero_is_highlighted() {
+        let mut pane = text_pane(0, 4, 12);
+        pane.content = vec![RowView::Text {
+            line: 0,
+            text: "abc".to_string(),
+        }];
+        pane.selection = Some(SelectionView {
+            start_row: 0,
+            start_col: 0,
+            end_row: 0,
+            end_col: 0,
+            block: false,
+        });
+        let grid = render_layout(
+            &ScreenLayout {
+                panes: vec![pane],
+                tabstop: 8,
+                ..Default::default()
+            },
+            12,
+            5,
+            &Theme::default(),
+        );
+        let selected = Theme::default().selection;
+        assert_eq!(grid.cell(0, 0).unwrap().style, selected);
+        assert_ne!(grid.cell(0, 1).unwrap().style, selected);
     }
 
     #[test]
