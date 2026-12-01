@@ -50,6 +50,11 @@ const MAX_GROUPS: usize = 64;
 const START_BUDGET: u64 = 100_000;
 const BUDGET_PER_CHAR: u64 = 20;
 const MAX_BUDGET: u64 = 2_000_000;
+/// Heap budget for saved backtracking states. Crossing it fails the whole
+/// search. It is large enough for a long `a*` or `.*` on a line with no
+/// captures, and small enough that a star plus a full capture vector cannot
+/// grow to gigabytes. Alternatives are never discarded to stay under it.
+const MAX_STACK_BYTES: usize = 32 * 1024 * 1024;
 /// How many compiled patterns to reuse. Syntax highlighting and `:s` search
 /// the same pattern once per line.
 const CACHE_CAP: usize = 48;
@@ -1380,6 +1385,22 @@ struct Matcher<'a> {
     ci: bool,
     multiline: bool,
     budget: Cell<u64>,
+    /// Set when the backtracking stack would pass [`MAX_STACK_BYTES`].
+    /// The rest of the search stops instead of continuing without a branch.
+    give_up: Cell<bool>,
+}
+
+/// Bytes one saved alternative occupies: the program counter, the state
+/// header, and the capture and aux elements stored on the heap.
+fn stacked_frame_bytes(caps_len: usize, aux_len: usize) -> usize {
+    std::mem::size_of::<usize>()
+        + std::mem::size_of::<State>()
+        + caps_len * std::mem::size_of::<Option<usize>>()
+        + aux_len * std::mem::size_of::<usize>()
+}
+
+fn frame_bytes(st: &State) -> usize {
+    stacked_frame_bytes(st.caps.len(), st.aux.len())
 }
 
 impl Matcher<'_> {
@@ -1432,8 +1453,12 @@ impl Matcher<'_> {
 
     fn exec(&self, prog: &[Inst], mut st: State) -> Option<State> {
         let mut stack: Vec<(usize, State)> = Vec::new();
+        let mut stack_bytes = 0usize;
         let mut pc = 0usize;
         loop {
+            if self.give_up.get() {
+                return None;
+            }
             let budget = self.budget.get();
             if budget == 0 {
                 return None;
@@ -1521,11 +1546,16 @@ impl Matcher<'_> {
                 Inst::Zs => st.zs = st.pos,
                 Inst::Ze => st.ze = Some(st.pos),
                 Inst::Split(a, b) => {
-                    // Every alternative stays on the stack. Discarding one
-                    // once the stack is "full" drops the choice a long `a*`
-                    // needs in order to give a character back, and the match
-                    // becomes a miss. The step budget ends a search that
-                    // would otherwise run away.
+                    // Keep the alternative. Dropping it would hide the choice
+                    // a long `a*` needs in order to give a character back.
+                    // If saving it would pass the byte budget, fail the whole
+                    // search instead of continuing with a hole in the stack.
+                    let bytes = frame_bytes(&st);
+                    if stack_bytes.saturating_add(bytes) > MAX_STACK_BYTES {
+                        self.give_up.set(true);
+                        return None;
+                    }
+                    stack_bytes += bytes;
                     stack.push((*b, st.clone()));
                     next = *a;
                 }
@@ -1621,6 +1651,7 @@ impl Matcher<'_> {
             if failed {
                 match stack.pop() {
                     Some((p, s)) => {
+                        stack_bytes = stack_bytes.saturating_sub(frame_bytes(&s));
                         pc = p;
                         st = s;
                     }
@@ -1704,12 +1735,13 @@ fn search(re: &Regex, text: &str, from_byte: usize, multiline: bool) -> Option<M
         ci: re.ci,
         multiline,
         budget: Cell::new(budget),
+        give_up: Cell::new(false),
     };
     let first = re.prog.first();
     let prefix = leading_literals(&re.prog);
     let text_end = offsets.last().copied().unwrap_or(0);
     for start in from_char..=chars.len() {
-        if matcher.budget.get() == 0 {
+        if matcher.give_up.get() || matcher.budget.get() == 0 {
             return None;
         }
         if !prefix.is_empty() {
@@ -2082,6 +2114,7 @@ mod tests {
             ci: false,
             multiline: false,
             budget: Cell::new(10_000),
+            give_up: Cell::new(false),
         };
         let state = State {
             pos: 0,
@@ -2156,6 +2189,7 @@ mod tests {
             ci: false,
             multiline: false,
             budget: Cell::new(1),
+            give_up: Cell::new(false),
         };
         assert!(starved.exec(&re.prog, state()).is_none());
         let funded = Matcher {
@@ -2164,6 +2198,7 @@ mod tests {
             ci: false,
             multiline: false,
             budget: Cell::new(100),
+            give_up: Cell::new(false),
         };
         assert!(funded.exec(&re.prog, state()).is_some());
 
@@ -2283,5 +2318,26 @@ mod tests {
         let hit = find_captures(r"\(a\)*ab", &captured, false).unwrap();
         assert_eq!((hit.start, hit.end), (0, captured.len()));
         assert_eq!(hit.groups, vec![Some((98, 99))]);
+    }
+
+    #[test]
+    fn the_backtrack_stack_fails_closed_at_its_byte_budget() {
+        let pattern = format!(r"{}a*ab", r"\(x\)".repeat(MAX_GROUPS));
+        // A full capture vector plus a modest star still fits and matches.
+        let modest = format!("{}{}b", "x".repeat(MAX_GROUPS), "a".repeat(1_000));
+        assert_eq!(find(&pattern, &modest, false), Some((0, modest.len())));
+        // The same star, long enough that saved states would pass the byte
+        // budget, stops the search. It does not drop branches and keep going,
+        // and it does not spend the time to allocate gigabytes.
+        let one = stacked_frame_bytes(MAX_GROUPS * 2, 1);
+        let too_many = MAX_STACK_BYTES / one + 64;
+        let huge = format!("{}{}b", "x".repeat(MAX_GROUPS), "a".repeat(too_many));
+        let started = std::time::Instant::now();
+        assert_eq!(find(&pattern, &huge, false), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "stack budget took {:?}",
+            started.elapsed()
+        );
     }
 }
