@@ -129,16 +129,23 @@ fn mapped_wq_and_x_write_the_edit_and_quit() {
     }
 }
 
+// Windows `File::set_len` on a file that still has a mapping fails with
+// ERROR_USER_MAPPED_FILE (1224) before the guard can run. Truncation of a
+// live mapping is a Unix behaviour; the guard stays covered here.
+#[cfg(unix)]
 #[test]
 fn truncating_a_mapped_file_is_reported_instead_of_crashing() {
-    let path = path("trunc");
-    write_mapped_fixture(&path);
+    let saved_at = path("trunc");
+    write_mapped_fixture(&saved_at);
     let mut session = Session::new();
-    session.open_file(&path).unwrap();
+    session.open_file(&saved_at).unwrap();
     session.editor.set_line_text(0, "KEEP".to_string()).unwrap();
-    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_len(8).unwrap();
-    drop(file);
+    let handle = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&saved_at)
+        .unwrap();
+    handle.set_len(8).unwrap();
+    drop(handle);
     let mut tui = Tui::new(session);
     let row = tui.grid(40, 8).row_text(0);
     let history = tui.session.message_history().join("\n");
@@ -156,5 +163,29 @@ fn truncating_a_mapped_file_is_reported_instead_of_crashing() {
         err.is_err(),
         "saving after a truncated mapping must be refused"
     );
-    let _ = std::fs::remove_file(&path);
+    let other = path("trunc-other");
+    tui.session
+        .ex(&format!("w {}", other.display()))
+        .expect("save-as of the surviving lines");
+    let history = tui.session.message_history().join("\n");
+    assert!(
+        history.contains("surviving"),
+        "save-as should warn that unedited lines were dropped, got {history:?}"
+    );
+    let saved = std::fs::read(&other).unwrap();
+    assert!(
+        saved.starts_with(b"KEEP\n"),
+        "save-as should keep the edited line, got {saved:?}"
+    );
+    assert!(
+        tui.session
+            .ex(&format!("w {}", saved_at.display()))
+            .is_err(),
+        "writing the truncated file must stay refused"
+    );
+    tui.session
+        .ex("w")
+        .expect("the new name is not the truncated file");
+    let _ = std::fs::remove_file(&saved_at);
+    let _ = std::fs::remove_file(&other);
 }

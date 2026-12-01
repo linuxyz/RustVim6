@@ -184,8 +184,8 @@ fn assert_mapped_view(buf: &Buffer, file_len: u64) {
     for idx in check {
         let line = &buf.lines()[idx];
         assert!(
-            line.text_points_into_shared(),
-            "line {idx} text is not a pointer into the shared map"
+            !line.text_points_into_shared(),
+            "line {idx} &str must be a private snapshot, not a pointer into the file map"
         );
     }
     if buf.line_count() > 1 {
@@ -391,7 +391,7 @@ fn tui_opens_a_large_file_scrolls_and_copy_on_write_edits() {
     );
     assert!(!buf.lines()[0].text_points_into_shared());
     assert_eq!(buf.lines()[1].backing(), LineBacking::Mmap);
-    assert!(buf.lines()[1].text_points_into_shared());
+    assert!(!buf.lines()[1].text_points_into_shared());
     assert_eq!(buf.line_str(1).unwrap().len(), LARGE_RECORD - 1);
     assert!(buf.lines()[1].shares_allocation_with(&buf.lines()[lines - 1]));
     assert_eq!(buf.lines()[lines - 1].backing(), LineBacking::Mmap);

@@ -1,7 +1,7 @@
 //! Buffer: one open document.
 
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use rvim_core::text::{snap_byte, split_lines};
 use rvim_core::{Col, Lineno, Pos, VimError, VimResult};
@@ -72,8 +72,12 @@ pub struct Buffer {
     readonly: bool,
     help: bool,
     /// The mapped file was truncated on disk. Unedited lines were dropped and
-    /// must not be written back over the file.
+    /// must not be written back over that file. A different path is allowed.
     mapping_lost: bool,
+    /// Canonical path of the mapping that was dropped, when `mapping_lost`.
+    lost_path: Option<PathBuf>,
+    /// Shown after a save that kept the surviving lines and skipped the rest.
+    write_note: Option<String>,
     /// Last cursor position remembered for this buffer.
     pub last_cursor: Pos,
 }
@@ -95,6 +99,8 @@ impl Buffer {
             readonly: false,
             help: false,
             mapping_lost: false,
+            lost_path: None,
+            write_note: None,
             last_cursor: Pos::new(0, 0),
         }
     }
@@ -419,29 +425,47 @@ impl Buffer {
         Ok(())
     }
 
+    /// A note from the last successful save, if unedited mapped lines were
+    /// dropped and the rest was written somewhere else.
+    pub fn take_write_note(&mut self) -> Option<String> {
+        self.write_note.take()
+    }
+
     /// Drop a mapping that the next write would truncate, or copy it out first.
+    ///
+    /// Overwriting the truncated file is refused. `:w other` is allowed: the
+    /// lines already edited are still in the buffer, and the caller reports
+    /// [`Self::take_write_note`].
     fn prepare_overwrite(&mut self, path: &Path) -> VimResult<()> {
-        if self.mapping_lost {
-            return Err(VimError::new(
-                "E212",
-                "Can't write: the mapped file was truncated and its text was dropped",
-            ));
+        if self.mapping_lost && self.path_is_lost_file(path) {
+            return Err(lost_mapping_error());
         }
-        if self.abandon_truncated_mapping() {
-            return Err(VimError::new(
-                "E212",
-                "File was truncated while mapped; unedited lines were dropped and not written",
-            ));
+        if self.abandon_truncated_mapping() && self.path_is_lost_file(path) {
+            return Err(lost_mapping_error());
+        }
+        if self.mapping_lost {
+            self.write_note = Some(
+                "W10: Mapped file was truncated; unedited lines were dropped, writing the surviving text"
+                    .to_string(),
+            );
+            return Ok(());
         }
         self.release_mapping_for_overwrite(path);
         Ok(())
     }
 
-    /// Copy a mapping of `path` into a heap buffer and drop the map.
+    fn path_is_lost_file(&self, path: &Path) -> bool {
+        self.lost_path
+            .as_deref()
+            .is_some_and(|lost| paths_same(lost, path))
+    }
+
+    /// Copy mapped lines of `path` into private strings and drop the map.
     ///
-    /// `File::create` / replacing that inode while it is mapped truncates the
-    /// view out from under the lines (SIGBUS on Linux, a sharing violation on
-    /// Windows). The copy is the file image the lines already index.
+    /// Replacing that file while it is mapped truncates the view out from
+    /// under the lines (SIGBUS on Linux, a sharing violation on Windows).
+    /// Each line is snapshotted with a UTF-8 check, not re-read as `&str`
+    /// from the mapping.
     fn release_mapping_for_overwrite(&mut self, path: &Path) {
         let Some(src) = self.lines.iter().find_map(|line| line.mapped_bytes()) else {
             return;
@@ -449,25 +473,31 @@ impl Buffer {
         if !src.same_file(path) {
             return;
         }
-        let owned = Rc::new(crate::line::FileBytes::owned(src.as_bytes().to_vec()));
         for line in &mut self.lines {
-            if let Some((start, end)) = line.span_of(&src) {
-                *line = Line::shared(Rc::clone(&owned), start, end);
-            }
+            line.detach_from_map();
         }
     }
 
     /// True when this buffer's mapping was truncated on disk. Replaces mapped
     /// lines with empty owned lines without reading the map. Owned edits are
     /// kept. A second call is a no-op so the warning is reported once.
+    ///
+    /// The file is statted once. Every mapped line shares that one mapping.
     pub fn abandon_truncated_mapping(&mut self) -> bool {
         if self.mapping_lost {
             return false;
         }
-        if !self.lines.iter().any(|line| line.file_was_truncated()) {
+        let Some(mapped) = self.lines.iter().find_map(|line| line.mapped_bytes()) else {
+            return false;
+        };
+        if !mapped.was_truncated() {
             return false;
         }
         self.mapping_lost = true;
+        self.lost_path = mapped
+            .mapped_path()
+            .map(Path::to_path_buf)
+            .or_else(|| self.name.clone());
         for line in &mut self.lines {
             if line.backing() == crate::LineBacking::Mmap {
                 *line = Line::new("");
@@ -514,5 +544,32 @@ impl Buffer {
             .find_map(|(i, ch)| (!rvim_core::charclass::is_blank(ch)).then_some(i))
             .unwrap_or(0);
         Ok(idx)
+    }
+}
+
+fn lost_mapping_error() -> VimError {
+    VimError::new(
+        "E212",
+        "File was truncated while mapped; unedited lines were dropped and not written",
+    )
+}
+
+/// True when `left` and `right` name the same existing file, or the same path.
+fn paths_same(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (fs::metadata(left), fs::metadata(right)) {
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return true;
+            }
+        }
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }

@@ -12,3 +12,7 @@ workspace = true
 [dependencies]
 rvim-core = { path = "../rvim-core" }
 memmap2 = "0.9"
+# Linux xattr copy when a save replaces an existing file. Already in the
+# workspace tree via memmap2; named here so the buffer crate can call it.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"

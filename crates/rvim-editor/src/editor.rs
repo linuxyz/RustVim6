@@ -1390,6 +1390,9 @@ impl Editor {
             self.buffer_mut(bufnr)?
                 .save_crypt(&target, bang, &source, method)?;
         }
+        if let Some(note) = self.buffer_mut(bufnr)?.take_write_note() {
+            self.messages.info(note);
+        }
         // ":w!" to the buffer's own file resets 'readonly' (bufwrite.c:1624).
         if bang && own_file && readonly {
             let _ = self.options.set("readonly", crate::OptValue::Bool(false));

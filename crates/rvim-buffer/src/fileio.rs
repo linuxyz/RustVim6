@@ -14,9 +14,9 @@
 //! undo record stores those lines as `String`s). A concurrent truncate of a
 //! mapped file is undefined.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rvim_core::{VimError, VimResult};
@@ -390,20 +390,39 @@ pub fn read_file(path: &Path) -> VimResult<String> {
 /// newline gains one when written back.
 /// Stream the buffer to `path`.
 ///
-/// The bytes are written to a sibling temporary file and then renamed into
-/// place, so a crash mid-write does not truncate the previous file. On Unix
-/// that rename also leaves an existing mapping of `path` attached to the old
-/// inode instead of truncating it. On Windows a file that is still mapped
-/// cannot be replaced; [`Buffer::save`](crate::Buffer::save) copies the
-/// mapping out and drops it before calling this.
+/// The bytes are written to a sibling temporary file and then moved into
+/// place, so a crash mid-write does not truncate the previous file. The
+/// temporary file takes the destination's mode (and, where the platform
+/// allows, owner and xattrs) before the move. A symlink is followed: the
+/// link itself stays, and the target file is replaced. On Unix a hard-linked
+/// destination is overwritten in place so the other names keep the new bytes.
+/// On Windows the destination is not deleted before the replacement succeeds.
+/// [`Buffer::save`](crate::Buffer::save) drops a mapping of `path` first.
 pub fn write_file(path: &Path, buffer: &Buffer) -> VimResult<()> {
-    let tmp = temp_sibling(path);
+    write_all_atomic(path, |out| write_buffer_contents(buffer, out))
+}
+
+fn write_all_atomic(
+    path: &Path,
+    write_body: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> VimResult<()> {
+    let dest = follow_symlink(path).map_err(|err| write_error(path, &err))?;
+    if dest.is_dir() {
+        return Err(write_error(
+            &dest,
+            &std::io::Error::new(ErrorKind::IsADirectory, "is a directory"),
+        ));
+    }
+    let tmp = temp_sibling(&dest);
     let result = (|| -> VimResult<()> {
-        let file = File::create(&tmp).map_err(|err| write_error(&tmp, &err))?;
+        let file = create_temp(&tmp).map_err(|err| write_error(&tmp, &err))?;
         let mut out = std::io::BufWriter::new(file);
-        write_buffer_contents(buffer, &mut out).map_err(|err| write_error(&tmp, &err))?;
+        write_body(&mut out).map_err(|err| write_error(&tmp, &err))?;
         out.flush().map_err(|err| write_error(&tmp, &err))?;
-        replace_file(&tmp, path).map_err(|err| write_error(path, &err))
+        // Close the temp before the replace. Windows `ReplaceFileW` requires it.
+        drop(out);
+        apply_dest_metadata(&tmp, &dest).map_err(|err| write_error(&tmp, &err))?;
+        replace_file(&tmp, &dest).map_err(|err| write_error(&dest, &err))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -411,7 +430,50 @@ pub fn write_file(path: &Path, buffer: &Buffer) -> VimResult<()> {
     result
 }
 
-fn temp_sibling(path: &Path) -> std::path::PathBuf {
+/// The file a write should change. A symlink is followed so the link stays
+/// and the target's bytes are replaced. A missing path is used as given.
+fn follow_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(err) => Err(err),
+    }
+}
+
+fn create_temp(tmp: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Private until `apply_dest_metadata` chmods to the destination mode.
+        // `open` would also apply the umask, which can drop bits the
+        // destination still has.
+        opts.mode(0o600);
+    }
+    opts.open(tmp)
+}
+
+fn apply_dest_metadata(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    let meta = match fs::metadata(dest) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    fs::set_permissions(tmp, meta.permissions())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, chown};
+        // A process that does not own the file cannot change the owner.
+        let _ = chown(tmp, Some(meta.uid()), Some(meta.gid()));
+        #[cfg(target_os = "linux")]
+        copy_xattrs(dest, tmp);
+    }
+    Ok(())
+}
+
+fn temp_sibling(path: &Path) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -424,15 +486,150 @@ fn temp_sibling(path: &Path) -> std::path::PathBuf {
 }
 
 fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
+    #[cfg(unix)]
     {
-        // `rename` does not replace an existing file on Windows. The
-        // destination must already have been unmapped by the caller.
-        if dest.exists() {
-            fs::remove_file(dest)?;
+        use std::os::unix::fs::MetadataExt;
+        // Keep the inode when other names still point at it. A rename would
+        // leave those names on the previous bytes.
+        if fs::metadata(dest).is_ok_and(|meta| meta.nlink() > 1) {
+            overwrite_in_place(tmp, dest)
+        } else {
+            fs::rename(tmp, dest)
         }
     }
-    fs::rename(tmp, dest)
+    #[cfg(windows)]
+    {
+        // `ReplaceFileW` keeps `dest` until the replacement has succeeded.
+        // Deleting it first would lose the old file if the rename then failed.
+        if fs::symlink_metadata(dest).is_ok() {
+            replace_file_w(dest, tmp)
+        } else {
+            fs::rename(tmp, dest)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::rename(tmp, dest)
+    }
+}
+
+/// Copy `tmp` onto the existing inode `dest`, then delete `tmp`.
+#[cfg(unix)]
+fn overwrite_in_place(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut input = File::open(tmp)?;
+    let mut output = OpenOptions::new().write(true).open(dest)?;
+    let copied = std::io::copy(&mut input, &mut output)?;
+    output.set_len(copied)?;
+    drop(output);
+    drop(input);
+    fs::remove_file(tmp)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn replace_file_w(dest: &Path, tmp: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const REPLACEFILE_IGNORE_MERGE_ERRORS: u32 = 0x0000_0002;
+    const REPLACEFILE_IGNORE_ACL_ERRORS: u32 = 0x0000_0004;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReplaceFileW(
+            replaced: *const u16,
+            replacement: *const u16,
+            backup: *const u16,
+            flags: u32,
+            exclude: *mut core::ffi::c_void,
+            reserved: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+    let dest_w = wide(dest);
+    let tmp_w = wide(tmp);
+    let ok = unsafe {
+        ReplaceFileW(
+            dest_w.as_ptr(),
+            tmp_w.as_ptr(),
+            core::ptr::null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Copy Linux extended attributes, including the POSIX ACL xattrs.
+///
+/// Failures are ignored: a filesystem without xattrs, or an attribute the
+/// process may not set, must not fail the write.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn copy_xattrs(from: &Path, to: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Some(from) = CString::new(from.as_os_str().as_bytes()).ok() else {
+        return;
+    };
+    let Some(to) = CString::new(to.as_os_str().as_bytes()).ok() else {
+        return;
+    };
+    let size = unsafe { libc::listxattr(from.as_ptr(), core::ptr::null_mut(), 0) };
+    if size <= 0 {
+        return;
+    }
+    let mut names = vec![0u8; size as usize];
+    let size = unsafe {
+        libc::listxattr(
+            from.as_ptr(),
+            names.as_mut_ptr().cast::<libc::c_char>(),
+            names.len(),
+        )
+    };
+    if size <= 0 {
+        return;
+    }
+    names.truncate(size as usize);
+    for name in names.split(|byte| *byte == 0) {
+        if name.is_empty() {
+            continue;
+        }
+        let Ok(name) = CString::new(name) else {
+            continue;
+        };
+        let value_size =
+            unsafe { libc::getxattr(from.as_ptr(), name.as_ptr(), core::ptr::null_mut(), 0) };
+        if value_size < 0 {
+            continue;
+        }
+        let mut value = vec![0u8; value_size as usize];
+        let got = unsafe {
+            libc::getxattr(
+                from.as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast::<libc::c_void>(),
+                value.len(),
+            )
+        };
+        if got < 0 {
+            continue;
+        }
+        value.truncate(got as usize);
+        let _ = unsafe {
+            libc::setxattr(
+                to.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast::<libc::c_void>(),
+                value.len(),
+                0,
+            )
+        };
+    }
 }
 
 fn write_error(path: &Path, err: &std::io::Error) -> VimError {
@@ -444,7 +641,7 @@ fn write_error(path: &Path, err: &std::io::Error) -> VimError {
 
 /// Stream the bytes `:write` stores (BOM + lines + EOLs) without a second
 /// full-buffer `Vec`. `Vec<u8>` implements `Write` and never fails here.
-fn write_buffer_contents(buffer: &Buffer, out: &mut impl std::io::Write) -> std::io::Result<()> {
+fn write_buffer_contents(buffer: &Buffer, out: &mut dyn Write) -> std::io::Result<()> {
     if buffer.is_bomb() {
         out.write_all(&[0xEF, 0xBB, 0xBF])?;
     }
@@ -473,15 +670,7 @@ pub fn write_file_crypt(
     // when `path` is not still mapped; `Buffer::save_crypt` releases that
     // mapping first. The ciphertext is then renamed into place.
     let body = crypt::encrypt(&serialize_buffer(buffer), key, method);
-    let tmp = temp_sibling(path);
-    let result = (|| -> VimResult<()> {
-        fs::write(&tmp, &body).map_err(|err| write_error(&tmp, &err))?;
-        replace_file(&tmp, path).map_err(|err| write_error(path, &err))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    write_all_atomic(path, |out| out.write_all(&body))
 }
 
 /// The exact bytes `:write` stores for `buffer` (BOM + lines + EOLs).
@@ -828,8 +1017,10 @@ mod tests {
                 .iter()
                 .all(|line| line.backing() == crate::LineBacking::Mmap)
         );
-        assert!(buf.lines()[0].text_points_into_shared());
+        // The line still indexes the map, but `as_str` is a private snapshot.
+        assert!(!buf.lines()[0].text_points_into_shared());
         assert_eq!(buf.line_str(0).unwrap().len(), above_len as usize);
+        assert!(buf.line_str(0).unwrap().bytes().all(|b| b == b'x'));
         #[cfg(target_os = "linux")]
         {
             let maps = fs::read_to_string("/proc/self/maps").unwrap();
@@ -961,5 +1152,66 @@ mod tests {
         assert!(buf.lines()[0].text_points_into_shared());
         assert!(buf.mapped_file_len().is_none());
         let _ = fs::remove_file(&fifo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_mode_symlink_and_hard_link() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let target = temp_file("mode");
+        fs::write(&target, b"old\n").unwrap();
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&target, perms).unwrap();
+
+        let link = temp_file("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut buf = Buffer::from_text(1, "via-link");
+        buf.save(&link, false).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"via-link\n");
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+
+        let linked = temp_file("hard");
+        fs::hard_link(&target, &linked).unwrap();
+        let inode = fs::metadata(&target).unwrap().ino();
+        buf.set_line_text(0, "via-link-2".to_string()).unwrap();
+        buf.save(&target, false).unwrap();
+        assert_eq!(fs::read(&linked).unwrap(), b"via-link-2\n");
+        assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(&linked).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&linked);
+        let _ = fs::remove_file(&target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mapped_text_stays_valid_utf8_after_a_same_length_rewrite() {
+        let path = temp_file("rewrite");
+        let len = MMAP_SIZE_FLOOR + 1;
+        write_sized(&path, len);
+        let buf = Buffer::open(1, &path).unwrap();
+        assert_eq!(buf.lines()[0].backing(), crate::LineBacking::Mmap);
+        assert!(!buf.lines()[0].text_points_into_shared());
+        let before = buf.line_str(0).unwrap();
+        assert_eq!(before.len(), len as usize);
+        assert!(before.bytes().all(|byte| byte == b'x'));
+
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all(&vec![0xFF; len as usize]).unwrap();
+        drop(file);
+        let after = buf.line_str(0).unwrap();
+        assert!(after.bytes().all(|byte| byte == b'x'));
+        assert_eq!(after.len(), len as usize);
+        let _ = fs::remove_file(&path);
     }
 }
