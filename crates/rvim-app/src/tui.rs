@@ -1785,6 +1785,7 @@ impl Tui {
     }
 
     pub fn grid(&mut self, cols: usize, rows: usize) -> Grid {
+        self.session.editor.guard_file_mappings();
         self.refresh_theme();
         let cols = cols.max(1);
         let rows = rows.max(1);

@@ -22,10 +22,53 @@ pub enum LineBacking {
     Owned,
 }
 
+/// Identity of the file a mapping was taken from, so a later save can tell
+/// whether it is about to overwrite that same inode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileIdentity {
+    pub(crate) fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            Self {
+                dev: u64::from(meta.volume_serial_number()),
+                ino: meta.file_index().unwrap_or(0),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = meta;
+            Self { dev: 0, ino: 0 }
+        }
+    }
+}
+
+struct MappedFile {
+    path: std::path::PathBuf,
+    identity: FileIdentity,
+    /// Length at map time. A shorter length on the same inode means the
+    /// mapping is no longer safe to read (SIGBUS / a stale view).
+    len: u64,
+}
+
 /// Shared file bytes. The map variant is only constructed for a successful
 /// read-only mapping of a regular file.
 pub(crate) struct FileBytes {
     inner: FileBytesInner,
+    mapped: Option<MappedFile>,
 }
 
 enum FileBytesInner {
@@ -34,16 +77,55 @@ enum FileBytesInner {
 }
 
 impl FileBytes {
-    pub(crate) fn mapped(map: memmap2::Mmap) -> Self {
+    pub(crate) fn mapped(
+        map: memmap2::Mmap,
+        path: &std::path::Path,
+        meta: &std::fs::Metadata,
+    ) -> Self {
         Self {
             inner: FileBytesInner::Mapped(map),
+            mapped: Some(MappedFile {
+                path: path.to_path_buf(),
+                identity: FileIdentity::of(meta),
+                len: meta.len(),
+            }),
         }
     }
 
     pub(crate) fn owned(data: Vec<u8>) -> Self {
         Self {
             inner: FileBytesInner::Owned(data),
+            mapped: None,
         }
+    }
+
+    /// The path still names this mapping's inode.
+    pub(crate) fn same_file(&self, path: &std::path::Path) -> bool {
+        let Some(mapped) = &self.mapped else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        FileIdentity::of(&meta) == mapped.identity
+    }
+
+    /// The mapped inode was truncated below the length we mapped.
+    ///
+    /// A missing path is not truncation: on Unix the inode stays readable
+    /// after unlink. A different inode is a replacement, and this mapping
+    /// still refers to the previous one.
+    pub(crate) fn was_truncated(&self) -> bool {
+        let Some(mapped) = &self.mapped else {
+            return false;
+        };
+        if !self.is_mapped() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(&mapped.path) else {
+            return false;
+        };
+        FileIdentity::of(&meta) == mapped.identity && meta.len() < mapped.len
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -154,14 +236,42 @@ impl Line {
         }
     }
 
+    pub(crate) fn mapped_bytes(&self) -> Option<Rc<FileBytes>> {
+        match &self.storage {
+            LineStorage::Shared { bytes, .. } if bytes.is_mapped() => Some(Rc::clone(bytes)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn span_of(&self, bytes: &Rc<FileBytes>) -> Option<(usize, usize)> {
+        match &self.storage {
+            LineStorage::Shared {
+                bytes: these,
+                start,
+                end,
+            } if Rc::ptr_eq(these, bytes) => Some((*start, *end)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn file_was_truncated(&self) -> bool {
+        match &self.storage {
+            LineStorage::Shared { bytes, .. } => bytes.was_truncated(),
+            LineStorage::Owned(_) => false,
+        }
+    }
+
+    #[allow(unsafe_code)]
     pub fn as_str(&self) -> &str {
         match &self.storage {
             LineStorage::Owned(text) => text,
             LineStorage::Shared { bytes, start, end } => {
                 let slice = &bytes.as_bytes()[*start..*end];
-                // Spans are split on ASCII line breaks inside bytes validated
-                // as UTF-8 when the buffer was built.
-                std::str::from_utf8(slice).expect("shared line span is valid UTF-8")
+                // SAFETY: shared spans are built only after `ensure_utf8` accepts
+                // the whole buffer, and they are split on ASCII CR/LF or a
+                // 3-byte BOM, which are UTF-8 boundaries. Re-checking here
+                // would scan a multi-megabyte line on every render.
+                unsafe { std::str::from_utf8_unchecked(slice) }
             }
         }
     }

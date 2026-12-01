@@ -96,10 +96,12 @@ pub struct PaneView {
     pub selection: Option<SelectionView>,
     /// True for the current window: reverse-video status line and the cursor.
     pub active: bool,
-    /// Syntax spans per content row: (start byte, end byte, style).
+    /// Syntax spans per content row: (start cell, end cell, style).
     ///
-    /// Rows are matched to `content` by index; later spans override earlier
-    /// ones (that is how a contained syntax item wins over its region).
+    /// Coordinates are columns in the already-scrolled window, not byte
+    /// offsets into the buffer line. `Tui` converts byte spans with
+    /// `display_col` and subtracts `pane.left` before storing them. Rows are
+    /// matched to `content` by index; later spans override earlier ones.
     pub highlights: Vec<Vec<(usize, usize, Style)>>,
 }
 

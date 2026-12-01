@@ -1,13 +1,13 @@
 # RustVim
 
-A Vim-compatible editor written from scratch in Rust. The editor core is
-**`std`-only** apart from the small `unicode-width` table used for CJK display
-width; the Windows GUI platform layer uses the `winapi` 0.3 bindings.
+A Vim-compatible editor written from scratch in Rust. The editor core uses
+the Rust standard library, the small `unicode-width` table for CJK display
+width, and `memmap2` (with `libc` on Unix) to map regular files larger than
+64 MiB. The Windows GUI platform layer uses the `winapi` 0.3 bindings.
 The editor baseline is Vim `v8.2.5172`;
 **Vim9 script** is anchored to Vim `v9.2.1398`
 (`https://github.com/vim/vim/tree/v9.2.1398`), including class/interface/enum/type
-alias syntax. The only third-party binding is `winapi` for the Windows GUI;
-M8 encryption/compression is self-contained (see [docs/PLAN.md](docs/PLAN.md)).
+alias syntax. Encryption/compression stays self-contained (see [docs/PLAN.md](docs/PLAN.md)).
 
 ## Status: M9 / 1.1 (Vim9 script, Windows GUI, jobs/channels/timers/terminal, encryption, packaging)
 
@@ -36,7 +36,7 @@ Known deviations are enumerated in [docs/compat_deviations.md](docs/compat_devia
 
 ```powershell
 pwsh -File scripts/fetch-reference.ps1   # fetch the Vim baseline (not versioned, ~57 MB)
-cargo build          # fetches winapi the first time
+cargo build          # fetches memmap2, and winapi on Windows, the first time
 cargo test
 
 target\debug\rvim.exe file.txt          # interactive TUI

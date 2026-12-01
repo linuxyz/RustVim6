@@ -1,6 +1,7 @@
 //! Buffer: one open document.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use rvim_core::text::{snap_byte, split_lines};
 use rvim_core::{Col, Lineno, Pos, VimError, VimResult};
@@ -70,6 +71,9 @@ pub struct Buffer {
     ml_empty: bool,
     readonly: bool,
     help: bool,
+    /// The mapped file was truncated on disk. Unedited lines were dropped and
+    /// must not be written back over the file.
+    mapping_lost: bool,
     /// Last cursor position remembered for this buffer.
     pub last_cursor: Pos,
 }
@@ -90,6 +94,7 @@ impl Buffer {
             ml_empty: true,
             readonly: false,
             help: false,
+            mapping_lost: false,
             last_cursor: Pos::new(0, 0),
         }
     }
@@ -389,6 +394,7 @@ impl Buffer {
         if self.readonly && !bang {
             return Err(VimError::read_only());
         }
+        self.prepare_overwrite(path)?;
         fileio::write_file(path, self)?;
         self.name = Some(path.to_path_buf());
         self.changed = false;
@@ -406,10 +412,68 @@ impl Buffer {
         if self.readonly && !bang {
             return Err(VimError::read_only());
         }
+        self.prepare_overwrite(path)?;
         fileio::write_file_crypt(path, self, key, method)?;
         self.name = Some(path.to_path_buf());
         self.changed = false;
         Ok(())
+    }
+
+    /// Drop a mapping that the next write would truncate, or copy it out first.
+    fn prepare_overwrite(&mut self, path: &Path) -> VimResult<()> {
+        if self.mapping_lost {
+            return Err(VimError::new(
+                "E212",
+                "Can't write: the mapped file was truncated and its text was dropped",
+            ));
+        }
+        if self.abandon_truncated_mapping() {
+            return Err(VimError::new(
+                "E212",
+                "File was truncated while mapped; unedited lines were dropped and not written",
+            ));
+        }
+        self.release_mapping_for_overwrite(path);
+        Ok(())
+    }
+
+    /// Copy a mapping of `path` into a heap buffer and drop the map.
+    ///
+    /// `File::create` / replacing that inode while it is mapped truncates the
+    /// view out from under the lines (SIGBUS on Linux, a sharing violation on
+    /// Windows). The copy is the file image the lines already index.
+    fn release_mapping_for_overwrite(&mut self, path: &Path) {
+        let Some(src) = self.lines.iter().find_map(|line| line.mapped_bytes()) else {
+            return;
+        };
+        if !src.same_file(path) {
+            return;
+        }
+        let owned = Rc::new(crate::line::FileBytes::owned(src.as_bytes().to_vec()));
+        for line in &mut self.lines {
+            if let Some((start, end)) = line.span_of(&src) {
+                *line = Line::shared(Rc::clone(&owned), start, end);
+            }
+        }
+    }
+
+    /// True when this buffer's mapping was truncated on disk. Replaces mapped
+    /// lines with empty owned lines without reading the map. Owned edits are
+    /// kept. A second call is a no-op so the warning is reported once.
+    pub fn abandon_truncated_mapping(&mut self) -> bool {
+        if self.mapping_lost {
+            return false;
+        }
+        if !self.lines.iter().any(|line| line.file_was_truncated()) {
+            return false;
+        }
+        self.mapping_lost = true;
+        for line in &mut self.lines {
+            if line.backing() == crate::LineBacking::Mmap {
+                *line = Line::new("");
+            }
+        }
+        true
     }
 
     /// Save to the buffer's own `name` (`:w` without arguments).

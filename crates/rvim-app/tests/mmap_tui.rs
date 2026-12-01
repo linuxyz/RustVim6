@@ -193,8 +193,16 @@ fn assert_mapped_view(buf: &Buffer, file_len: u64) {
     }
 }
 
+fn heavy_fixtures() -> bool {
+    std::env::var_os("RVIM_MMAP_HEAVY").is_some()
+}
+
 #[test]
 fn tui_opens_many_short_lines_scrolls_and_edits_one() {
+    if !heavy_fixtures() {
+        eprintln!("skipping 200k-line fixture; set RVIM_MMAP_HEAVY=1 to run it");
+        return;
+    }
     let tmp = Tmp::new("short");
     {
         let mut out = BufWriter::with_capacity(1 << 20, File::create(tmp.path()).unwrap());
@@ -322,6 +330,10 @@ fn tui_opens_a_very_long_line_and_scrolls_to_its_end() {
 
 #[test]
 fn tui_opens_a_large_file_scrolls_and_copy_on_write_edits() {
+    if !heavy_fixtures() {
+        eprintln!("skipping 256 MiB fixture; set RVIM_MMAP_HEAVY=1 to run it");
+        return;
+    }
     let tmp = Tmp::new("large");
     write_large(tmp.path());
     let file_len = std::fs::metadata(tmp.path()).unwrap().len();

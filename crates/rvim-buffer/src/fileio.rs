@@ -86,7 +86,11 @@ pub(crate) fn load_file(path: &Path, key: &str) -> VimResult<Option<LoadedFile>>
         && !crypt_header_blocks_mmap(&mut file);
     if try_map {
         if let Ok(map) = map_readonly(&file) {
-            return Ok(Some(finish_load(path, key, FileBytes::mapped(map))?));
+            return Ok(Some(finish_load(
+                path,
+                key,
+                FileBytes::mapped(map, path, &meta),
+            )?));
         }
         // The magic peek rewinds. Do it again in case mapping moved nothing
         // but a partial read did.
@@ -364,11 +368,51 @@ pub fn read_file(path: &Path) -> VimResult<String> {
 /// (bufwrite.c:2054-2062); RustVim does not model those options, so the
 /// default `'fixendofline'` behaviour applies — a file read without a trailing
 /// newline gains one when written back.
+/// Stream the buffer to `path`.
+///
+/// The bytes are written to a sibling temporary file and then renamed into
+/// place, so a crash mid-write does not truncate the previous file. On Unix
+/// that rename also leaves an existing mapping of `path` attached to the old
+/// inode instead of truncating it. On Windows a file that is still mapped
+/// cannot be replaced; [`Buffer::save`](crate::Buffer::save) copies the
+/// mapping out and drops it before calling this.
 pub fn write_file(path: &Path, buffer: &Buffer) -> VimResult<()> {
-    let file = File::create(path).map_err(|err| write_error(path, &err))?;
-    let mut out = std::io::BufWriter::new(file);
-    write_buffer_contents(buffer, &mut out).map_err(|err| write_error(path, &err))?;
-    out.flush().map_err(|err| write_error(path, &err))
+    let tmp = temp_sibling(path);
+    let result = (|| -> VimResult<()> {
+        let file = File::create(&tmp).map_err(|err| write_error(&tmp, &err))?;
+        let mut out = std::io::BufWriter::new(file);
+        write_buffer_contents(buffer, &mut out).map_err(|err| write_error(&tmp, &err))?;
+        out.flush().map_err(|err| write_error(&tmp, &err))?;
+        replace_file(&tmp, path).map_err(|err| write_error(path, &err))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn temp_sibling(path: &Path) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("buffer");
+    path.with_file_name(format!(".{name}.{}.{nanos}.rvimtmp", std::process::id()))
+}
+
+fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // `rename` does not replace an existing file on Windows. The
+        // destination must already have been unmapped by the caller.
+        if dest.exists() {
+            fs::remove_file(dest)?;
+        }
+    }
+    fs::rename(tmp, dest)
 }
 
 fn write_error(path: &Path, err: &std::io::Error) -> VimError {
@@ -405,13 +449,19 @@ pub fn write_file_crypt(
     key: &str,
     method: CryptMethod,
 ) -> VimResult<()> {
+    // The cipher needs a contiguous plaintext. Reading it here is safe only
+    // when `path` is not still mapped; `Buffer::save_crypt` releases that
+    // mapping first. The ciphertext is then renamed into place.
     let body = crypt::encrypt(&serialize_buffer(buffer), key, method);
-    fs::write(path, body).map_err(|e| {
-        VimError::new(
-            "E212",
-            format!("Can't open file for writing: {}: {e}", path.display()),
-        )
-    })
+    let tmp = temp_sibling(path);
+    let result = (|| -> VimResult<()> {
+        fs::write(&tmp, &body).map_err(|err| write_error(&tmp, &err))?;
+        replace_file(&tmp, path).map_err(|err| write_error(path, &err))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// The exact bytes `:write` stores for `buffer` (BOM + lines + EOLs).
@@ -429,7 +479,9 @@ pub fn serialize_buffer(buffer: &Buffer) -> Vec<u8> {
 /// Uses the same open path as a buffer (mmap above the floor, one read
 /// otherwise, decrypt when required) and returns one `String` per line that
 /// will be inserted. An empty file yields an empty vector, not a blank line.
-/// `Ok(None)` means the file does not exist.
+/// A leading UTF-8 BOM is stripped from the inserted text, the same way a
+/// buffer load removes it (fileio.c `check_for_bom`); the current buffer's
+/// `'bomb'` flag is left unchanged. `Ok(None)` means the file does not exist.
 pub fn read_logical_lines(path: &Path, key: &str) -> VimResult<Option<Vec<String>>> {
     let Some(loaded) = load_file(path, key)? else {
         return Ok(None);
@@ -788,6 +840,15 @@ mod tests {
             read_logical_lines(&empty, "").unwrap().unwrap(),
             Vec::<String>::new()
         );
+        // :read strips a leading UTF-8 BOM from the inserted text, the same
+        // way a buffer load does, and does not add a line for it.
+        let bom = temp_file("bomread");
+        fs::write(&bom, b"\xEF\xBB\xBFalpha\nbeta\n").unwrap();
+        assert_eq!(
+            read_logical_lines(&bom, "").unwrap().unwrap(),
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+        let _ = fs::remove_file(&bom);
         let _ = fs::remove_file(&mac);
         let _ = fs::remove_file(&dos);
         let _ = fs::remove_file(&empty);

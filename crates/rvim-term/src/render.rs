@@ -171,9 +171,10 @@ pub fn expand_cells(text: &str, tabstop: usize) -> Vec<char> {
 /// The screen cells of `text` in the half-open window `[skip, skip + take)`.
 ///
 /// Same expansion as [`expand_cells`] (tabs, `^X`, wide-character continuations)
-/// but only the visible window is allocated. Scanning still starts at the
-/// beginning of the line, because a tab's width depends on the column so far,
-/// and stops once the window is full.
+/// but only the visible window is allocated. The scan still starts at column 0,
+/// because a tab's width depends on the column so far, and stops once the
+/// window is full. A horizontally scrolled multi-megabyte line therefore
+/// walks the skipped prefix without storing it.
 pub fn visible_cells(text: &str, tabstop: usize, skip: usize, take: usize) -> String {
     if take == 0 {
         return String::new();

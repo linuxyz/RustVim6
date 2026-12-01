@@ -1652,6 +1652,27 @@ impl Editor {
         self.messages.echo(text);
     }
 
+    /// If a buffer's mapped file was truncated, drop those lines and report it.
+    ///
+    /// Reading the mapping after a truncate is a process crash (SIGBUS) or a
+    /// panic, not a recoverable I/O error. A stat that shows the same inode
+    /// is now shorter happens before the next draw or save. A truncate that
+    /// lands between that stat and the read can still fault; this is the
+    /// check that makes the usual "file changed underneath us" case fail
+    /// cleanly. Unedited mapped lines are discarded. Lines already copied
+    /// out by an edit are kept, and a later `:w` is refused.
+    pub fn guard_file_mappings(&mut self) {
+        let mut dropped = false;
+        for buf in &mut self.buffers {
+            if buf.abandon_truncated_mapping() {
+                dropped = true;
+            }
+        }
+        if dropped {
+            self.emsg("E814: File was truncated on disk; unedited mapped lines were dropped");
+        }
+    }
+
     /// Record an error. Vim's `emsg()` sets `ex_exitval = 1` (message.c:729), so
     /// every error — including ones raised deep inside a sourced script — is
     /// counted here and turned into the batch exit code at session end.

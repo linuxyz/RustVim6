@@ -74,6 +74,39 @@ fn highlight_command_changes_the_rendered_colour() {
     let _ = std::fs::remove_file(path);
 }
 
+#[test]
+fn scrolled_syntax_highlight_stays_on_the_keyword() {
+    // The keyword sits past the first screen. `$` scrolls it into view.
+    let prefix = " ".repeat(40);
+    let source = format!("{prefix}fn rest\n");
+    let (session, path) = open_named("rvim_m6_scroll.rs", &source);
+    let mut tui = Tui::new(session);
+    let _ = screen(&mut tui, ":syntax on<CR>$", 12, 6);
+    let left = tui.session.editor.windows.current().left;
+    assert!(left > 0, "the line should scroll");
+    let keyword_at = prefix.len();
+    assert!(keyword_at >= left, "fn should be inside the window");
+    let grid = tui.grid(12, 6);
+    let window_col = keyword_at - left;
+    let keyword = Color::Rgb(86, 156, 214);
+    assert_eq!(
+        grid.cell(0, window_col).unwrap().ch,
+        'f',
+        "window col {window_col} left={left}"
+    );
+    assert_eq!(grid.cell(0, window_col).unwrap().style.fg, keyword);
+    assert_eq!(grid.cell(0, window_col + 1).unwrap().ch, 'n');
+    assert_eq!(grid.cell(0, window_col + 1).unwrap().style.fg, keyword);
+    if window_col > 0 {
+        assert_ne!(
+            grid.cell(0, window_col - 1).unwrap().style.fg,
+            keyword,
+            "the cell before fn is not the keyword"
+        );
+    }
+    let _ = std::fs::remove_file(path);
+}
+
 // ------------------------------------------------------------ filetype map
 
 #[test]
