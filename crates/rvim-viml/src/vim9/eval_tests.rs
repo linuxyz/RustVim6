@@ -166,7 +166,7 @@ fn integer_comparison_does_not_subtract_and_overflow() {
         (i64::MIN, i64::MAX, -1),
     ] {
         assert_eq!(
-            compare_values(&Value::Number(a), &Value::Number(b)).unwrap(),
+            compare_values(&Value::Number(a), &Value::Number(b), false).unwrap(),
             expected
         );
     }
@@ -289,4 +289,59 @@ g:r = F(2)
 "#);
     result.unwrap();
     assert_eq!(global(&env, "r"), "12");
+}
+
+#[test]
+fn dividing_the_minimum_number_does_not_overflow() {
+    let (env, result) = run(r#"vim9script
+var n = 0 - 9223372036854775807 - 1
+g:q = n / -1
+g:m = n % -1
+"#);
+    result.unwrap();
+    assert_eq!(global(&env, "q"), i64::MAX.to_string());
+    assert_eq!(global(&env, "m"), "0");
+}
+
+#[test]
+fn shifts_bind_looser_than_addition_and_multiplication() {
+    let (env, result) = run(r#"vim9script
+g:shifted = 1 << 3
+g:add_first = 1 + 2 << 3
+g:shift_right = 1 << 2 + 3
+g:shift_mul = 1 << 2 * 3
+g:mul_left = 2 * 3 << 1
+g:wide = 1 << 64
+g:logical = -1 >> 1
+"#);
+    result.unwrap();
+    assert_eq!(global(&env, "shifted"), "8");
+    assert_eq!(global(&env, "add_first"), "24");
+    assert_eq!(global(&env, "shift_right"), "32");
+    assert_eq!(global(&env, "shift_mul"), "64");
+    assert_eq!(global(&env, "mul_left"), "12");
+    assert_eq!(global(&env, "wide"), "0");
+    assert_eq!(global(&env, "logical"), i64::MAX.to_string());
+    let (_, result) = run("vim9script\ng:x = 1 << -1\n");
+    assert_eq!(result.unwrap_err().code, "E1709");
+}
+
+#[test]
+fn case_suffixes_change_string_and_pattern_matching() {
+    let (env, result) = run(r#"vim9script
+g:eq = 'AbC' ==? 'abc'
+g:exact = 'AbC' == 'abc'
+g:match = 'abc' =~? 'ABC'
+g:sensitive = 'abc' =~ 'ABC'
+g:order = 'B' <? 'a'
+g:bytes = 'B' < 'a'
+"#);
+    result.unwrap();
+    assert_eq!(global(&env, "eq"), "v:true");
+    assert_eq!(global(&env, "exact"), "v:false");
+    assert_eq!(global(&env, "match"), "v:true");
+    assert_eq!(global(&env, "sensitive"), "v:false");
+    // 'B' is before 'a' by code point, and after it when case is folded.
+    assert_eq!(global(&env, "order"), "v:false");
+    assert_eq!(global(&env, "bytes"), "v:true");
 }

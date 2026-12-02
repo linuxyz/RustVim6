@@ -240,18 +240,77 @@ fn case_flags(env: &mut Env, host: &mut dyn Host, op: &str) -> (bool, bool) {
     (ignore_case, smartcase)
 }
 
-fn regex_flags(_env: &mut Env, host: &mut dyn Host, op: &str) -> bool {
+fn regex_ignore_case(host: &mut dyn Host, op: &str, pattern: &str) -> bool {
     if op.ends_with('#') {
         return false;
     }
     if op.ends_with('?') {
         return true;
     }
-    // Default follows 'ignorecase'; 'smartcase' only matters when the pattern
-    // itself contains upper case letters (checked below).
-    host.option_get("ignorecase")
+    // Default follows 'ignorecase'. With 'smartcase', an uppercase letter in
+    // the pattern makes the match sensitive unless `\c` forces ignore-case
+    // (eval.c regexp_match() / ignorecase + smartcase).
+    let ignore_case = host
+        .option_get("ignorecase")
         .map(|v| v.truthy())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !ignore_case {
+        return false;
+    }
+    let smartcase = host
+        .option_get("smartcase")
+        .map(|v| v.truthy())
+        .unwrap_or(false);
+    !(smartcase && pattern_has_smartcase_upper(pattern))
+}
+
+/// True when 'smartcase' should turn a match case-sensitive. `\c` keeps
+/// ignore-case; other escapes are skipped so a backslash is not an uppercase
+/// letter of its own.
+fn pattern_has_smartcase_upper(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    let mut force_ignore = false;
+    let mut upper = false;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if chars.next() == Some('c') {
+                force_ignore = true;
+            }
+            continue;
+        }
+        if c.is_uppercase() {
+            upper = true;
+        }
+    }
+    upper && !force_ignore
+}
+
+/// `num_divide()` (eval.c). Division by zero is not an error. `VARNUM_MIN / -1`
+/// does not fit in a number; Rust would panic on that overflow.
+pub(crate) fn num_divide(dividend: i64, divisor: i64) -> i64 {
+    if divisor == 0 {
+        if dividend == 0 {
+            i64::MIN
+        } else if dividend < 0 {
+            i64::MIN + 1
+        } else {
+            i64::MAX
+        }
+    } else if dividend == i64::MIN && divisor == -1 {
+        i64::MAX
+    } else {
+        dividend / divisor
+    }
+}
+
+/// `num_modulus()`. A zero divisor is 0. `VARNUM_MIN % -1` is the remainder 0;
+/// the overflowing quotient must not be evaluated.
+pub(crate) fn num_modulus(dividend: i64, divisor: i64) -> i64 {
+    if divisor == 0 || (dividend == i64::MIN && divisor == -1) {
+        0
+    } else {
+        dividend % divisor
+    }
 }
 
 fn eval_binary(
@@ -280,8 +339,8 @@ fn eval_binary(
 
     // Regex match operators.
     if base == "=~" || base == "!~" {
-        let ignore_case = regex_flags(env, host, op);
         let pattern = right.to_string_value();
+        let ignore_case = regex_ignore_case(host, op, &pattern);
         let text = left.to_string_value();
         let hit = regex_mvp::is_match(&pattern, &text, ignore_case);
         return Ok(Value::Number(if (base == "=~") == hit { 1 } else { 0 }));
@@ -340,28 +399,14 @@ fn eval_binary(
             _ => {
                 let divisor = right.as_number()?;
                 let dividend = left.as_number()?;
-                Ok(Value::Number(if divisor == 0 {
-                    if dividend == 0 {
-                        i64::MIN
-                    } else if dividend < 0 {
-                        i64::MIN + 1
-                    } else {
-                        i64::MAX
-                    }
-                } else {
-                    dividend / divisor
-                }))
+                Ok(Value::Number(num_divide(dividend, divisor)))
             }
         },
         "%" => {
             // num_modulus(): modulus by zero is 0, without an error.
             let divisor = right.as_number()?;
             let dividend = left.as_number()?;
-            Ok(Value::Number(if divisor == 0 {
-                0
-            } else {
-                dividend % divisor
-            }))
+            Ok(Value::Number(num_modulus(dividend, divisor)))
         }
         "==" | "!=" | ">" | ">=" | "<" | "<=" => {
             // Ordering comparisons are only defined for numbers, floats and
@@ -767,5 +812,73 @@ mod tests {
         assert_eq!(ev("v:null == 0").to_number(), 1);
         assert_eq!(ev("v:true == 'v:true'").to_number(), 1);
         assert_eq!(ev("v:false == 'v:false'").to_number(), 1);
+    }
+
+    #[test]
+    fn dividing_the_minimum_number_does_not_overflow() {
+        // num_divide(): VARNUM_MIN / -1 cannot be represented and is VARNUM_MAX.
+        // num_modulus(): the remainder is 0. Both used to panic.
+        let min = "(0 - 9223372036854775807 - 1)";
+        assert_eq!(ev(min).to_number(), i64::MIN);
+        assert_eq!(ev(&format!("{min} / -1")).to_number(), i64::MAX);
+        assert_eq!(ev(&format!("{min} % -1")).to_number(), 0);
+        assert_eq!(ev(&format!("{min} / 1")).to_number(), i64::MIN);
+        assert_eq!(ev("1 / 0").to_number(), i64::MAX);
+        assert_eq!(ev("0 / 0").to_number(), i64::MIN);
+        assert_eq!(ev("-2 / 0").to_number(), i64::MIN + 1);
+        assert_eq!(ev("5 % 0").to_number(), 0);
+    }
+
+    #[test]
+    fn shifts_are_logical_and_stop_at_the_word_width() {
+        assert_eq!(ev("1 << 3").to_number(), 8);
+        // Shifts are expr5: looser than + and *, so the arithmetic binds first.
+        assert_eq!(ev("1 + 2 << 3").to_number(), 24);
+        assert_eq!(ev("1 << 2 + 3").to_number(), 32);
+        assert_eq!(ev("1 << 2 * 3").to_number(), 64);
+        assert_eq!(ev("2 * 3 << 1").to_number(), 12);
+        assert_eq!(ev("8 >> 1").to_number(), 4);
+        assert_eq!(ev("-1 >> 1").to_number(), i64::MAX);
+        assert_eq!(ev("1 << 64").to_number(), 0);
+        assert_eq!(ev("8 >> 64").to_number(), 0);
+        let mut env = Env::new();
+        let expr = crate::expr::parse_expression("1 << -1").unwrap();
+        assert_eq!(
+            eval(&expr, &mut env, &mut NoHost).unwrap_err().code,
+            "E1709"
+        );
+    }
+
+    struct OptHost {
+        ignore: bool,
+        smart: bool,
+    }
+
+    impl Host for OptHost {
+        fn option_get(&mut self, name: &str) -> Option<Value> {
+            match name {
+                "ignorecase" => Some(Value::Number(i64::from(self.ignore))),
+                "smartcase" => Some(Value::Number(i64::from(self.smart))),
+                _ => None,
+            }
+        }
+    }
+
+    fn ev_opt(src: &str, ignore: bool, smart: bool) -> Value {
+        let mut env = Env::new();
+        let expr = crate::expr::parse_expression(src).unwrap();
+        eval(&expr, &mut env, &mut OptHost { ignore, smart }).unwrap()
+    }
+
+    #[test]
+    fn regex_match_honours_smartcase() {
+        // 'ignorecase' alone folds case. 'smartcase' makes an uppercase
+        // pattern sensitive. `=~?` ignores both options; `=~#` matches case.
+        assert_eq!(ev_opt("'ABC' =~ 'abc'", true, false).to_number(), 1);
+        assert_eq!(ev_opt("'abc' =~ 'ABC'", true, true).to_number(), 0);
+        assert_eq!(ev_opt("'ABC' =~ 'abc'", true, true).to_number(), 1);
+        assert_eq!(ev_opt("'abc' =~? 'ABC'", true, true).to_number(), 1);
+        assert_eq!(ev_opt("'ABC' =~# 'abc'", true, false).to_number(), 0);
+        assert_eq!(ev_opt(r"'abc' =~ '\cABC'", true, true).to_number(), 1);
     }
 }

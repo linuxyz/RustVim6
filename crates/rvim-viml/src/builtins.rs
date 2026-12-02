@@ -20,6 +20,29 @@ fn err(code: &'static str, msg: impl Into<String>) -> VimError {
     VimError::new(code, msg.into())
 }
 
+/// Largest `range()` result. A count past this, or one that does not fit in
+/// `i128` arithmetic, fails the call instead of wrapping and looping.
+const MAX_RANGE_ITEMS: i128 = 1_048_576;
+const MAX_REPEAT_ITEMS: usize = 1_048_576;
+const MAX_REPEAT_BYTES: usize = 16 * 1024 * 1024;
+
+fn range_count(start: i64, end: i64, stride: i64) -> i128 {
+    let start = i128::from(start);
+    let end = i128::from(end);
+    let stride = i128::from(stride);
+    if stride > 0 {
+        if start > end {
+            0
+        } else {
+            (end - start) / stride + 1
+        }
+    } else if start < end {
+        0
+    } else {
+        (start - end) / (-stride) + 1
+    }
+}
+
 /// `tv_equal()` with the optional ignore-case flag used by index()/count().
 fn tv_equal_with(a: &Value, b: &Value, ignore_case: bool) -> bool {
     if ignore_case {
@@ -293,7 +316,12 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
         // -------------------------------------------------------- numbers
         "abs" => match arg(args, 0) {
             Value::Float(f) => Ok(Value::Float(f.abs())),
-            v => Ok(Value::Number(v.as_number()?.abs())),
+            v => {
+                // i64::MIN.abs() panics. The absolute value does not fit, so
+                // the result is VARNUM_MAX, the same stand-in num_divide uses.
+                let n = v.as_number()?;
+                Ok(Value::Number(n.checked_abs().unwrap_or(i64::MAX)))
+            }
         },
         "ceil" => Ok(Value::Float(arg(args, 0).to_float()?.ceil())),
         "floor" => Ok(Value::Float(arg(args, 0).to_float()?.floor())),
@@ -449,17 +477,44 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
         }
         "fnameescape" => Ok(Value::String(fnameescape(&sarg(args, 0)))),
         "repeat" => {
+            let times_n = narg(args, 1);
+            if times_n <= 0 {
+                return if matches!(arg(args, 0), Value::List(_)) {
+                    Ok(Value::list(Vec::new()))
+                } else {
+                    Ok(Value::String(String::new()))
+                };
+            }
+            let times = usize::try_from(times_n).unwrap_or(usize::MAX);
             if let Value::List(l) = arg(args, 0) {
-                let times = narg(args, 1).max(0) as usize;
                 let items = l.borrow().clone();
-                let mut out = Vec::new();
+                if items.is_empty() {
+                    return Ok(Value::list(Vec::new()));
+                }
+                let count = items.len().saturating_mul(times);
+                if count > MAX_REPEAT_ITEMS {
+                    return Err(err(
+                        "E1510",
+                        format!("Value too large: repeat of {count} items"),
+                    ));
+                }
+                let mut out = Vec::with_capacity(count);
                 for _ in 0..times {
                     out.extend(items.iter().cloned());
                 }
                 return Ok(Value::list(out));
             }
             let text = sarg(args, 0);
-            let times = narg(args, 1).max(0) as usize;
+            if text.is_empty() {
+                return Ok(Value::String(String::new()));
+            }
+            let bytes = text.len().saturating_mul(times);
+            if bytes > MAX_REPEAT_BYTES {
+                return Err(err(
+                    "E1510",
+                    format!("Value too large: repeat of {bytes} bytes"),
+                ));
+            }
             Ok(Value::String(text.repeat(times)))
         }
         "split" => {
@@ -873,18 +928,20 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
             if stride == 0 {
                 return Err(err("E726", "Stride is zero".to_string()));
             }
-            let mut out = Vec::new();
+            let count = range_count(start, end, stride);
+            if count > MAX_RANGE_ITEMS {
+                return Err(err(
+                    "E1510",
+                    format!("Value too large: range of {count} items"),
+                ));
+            }
+            let mut out = Vec::with_capacity(count as usize);
             let mut cur = start;
-            if stride > 0 {
-                while cur <= end {
-                    out.push(Value::Number(cur));
-                    cur = cur.wrapping_add(stride);
-                }
-            } else {
-                while cur >= end {
-                    out.push(Value::Number(cur));
-                    cur = cur.wrapping_add(stride);
-                }
+            for _ in 0..count {
+                out.push(Value::Number(cur));
+                // The count already stops before the next step would pass
+                // `end` or wrap past the end of i64.
+                cur = cur.saturating_add(stride);
             }
             Ok(Value::list(out))
         }
@@ -1636,5 +1693,61 @@ mod tests {
         assert_eq!(run("len(v:true)", &mut env).to_number(), 0);
         assert_eq!(run("len([1, 2])", &mut env).to_number(), 2);
         assert_eq!(run("len({'a': 1})", &mut env).to_number(), 1);
+    }
+
+    #[test]
+    fn abs_of_the_minimum_number_does_not_panic() {
+        let mut env = Env::new();
+        assert_eq!(
+            run("abs(0 - 9223372036854775807 - 1)", &mut env).to_number(),
+            i64::MAX
+        );
+        assert_eq!(run("abs(-3)", &mut env).to_number(), 3);
+    }
+
+    #[test]
+    fn range_stops_before_a_step_would_wrap() {
+        let mut env = Env::new();
+        // The old loop used wrapping_add, so a stride that jumps past i64::MAX
+        // kept going through the negative numbers.
+        assert_eq!(
+            run(
+                "range(9223372036854775807 - 5, 9223372036854775807, 10)",
+                &mut env
+            )
+            .to_string_value(),
+            "[9223372036854775802]"
+        );
+        assert_eq!(
+            run("range(3, 1, -1)", &mut env).to_string_value(),
+            "[3, 2, 1]"
+        );
+        assert_eq!(run("range(4)", &mut env).to_string_value(), "[0, 1, 2, 3]");
+        let expr = parse_expression("range(0, 9223372036854775807)").unwrap();
+        assert_eq!(
+            eval(&expr, &mut env, &mut NoHost).unwrap_err().code,
+            "E1510"
+        );
+    }
+
+    #[test]
+    fn repeat_rejects_a_result_that_would_not_fit() {
+        let mut env = Env::new();
+        assert_eq!(run("repeat('ab', 3)", &mut env).to_string_value(), "ababab");
+        assert_eq!(
+            run("repeat([1], 3)", &mut env).to_string_value(),
+            "[1, 1, 1]"
+        );
+        assert_eq!(run("repeat('ab', 0)", &mut env).to_string_value(), "");
+        let expr = parse_expression("repeat('a', 9223372036854775807)").unwrap();
+        assert_eq!(
+            eval(&expr, &mut env, &mut NoHost).unwrap_err().code,
+            "E1510"
+        );
+        let expr = parse_expression("repeat([1], 9223372036854775807)").unwrap();
+        assert_eq!(
+            eval(&expr, &mut env, &mut NoHost).unwrap_err().code,
+            "E1510"
+        );
     }
 }
