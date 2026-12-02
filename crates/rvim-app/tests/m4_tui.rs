@@ -221,12 +221,15 @@ fn command_line_runs_ex_commands() {
 fn command_line_is_rendered_while_editing() {
     let session = open(&["x"]);
     let mut tui = Tui::new(session);
-    let rows = screen(&mut tui, ":set nu", 30, 5);
-    assert_eq!(
-        rows[rows.len() - 1],
-        ":set nu",
-        "prompt row shows what is typed"
+    let rows = screen(&mut tui, ":set nu", 40, 5);
+    let row = &rows[rows.len() - 1];
+    assert!(
+        row.starts_with(":set nu "),
+        "prompt row shows what is typed: {row}"
     );
+    let cmdline = tui.cmdline.as_ref().expect("command line still open");
+    assert_eq!(cmdline.text, "set nu");
+    assert_eq!(cmdline.cursor, cmdline.text.chars().count());
 }
 
 #[test]
@@ -261,7 +264,14 @@ fn tab_completion_opens_the_wildmenu() {
     let rows = screen(&mut tui, ":se<TAB>", 40, 5);
     let menu_row = &rows[rows.len() - 2];
     assert!(menu_row.contains("set"), "wildmenu: {menu_row:?}");
-    assert_eq!(rows[rows.len() - 1], ":set", "the match is inserted");
+    assert!(
+        rows[rows.len() - 1].starts_with(":set"),
+        "the match is inserted: {}",
+        rows[rows.len() - 1]
+    );
+    let cmdline = tui.cmdline.as_ref().expect("command line still open");
+    assert_eq!(cmdline.text, "set");
+    assert_eq!(cmdline.cursor, "set".chars().count());
 }
 
 // ---------------------------------------------------------------- search
@@ -1116,6 +1126,57 @@ fn ctrl_a_repeats_with_dot_and_undoes_in_one_step() {
     assert_eq!(line_text(&tui), "44", "one undo step per increment");
 }
 // ------------------------------------------------ command line and history
+
+#[test]
+fn a_finished_ex_command_shows_a_dim_hint_without_moving_the_cursor() {
+    let mut tui = Tui::new(open(&["one"]));
+    let rows = screen(&mut tui, ":write", 60, 5);
+    let cmdline = tui.cmdline.as_ref().unwrap();
+    assert_eq!(cmdline.text, "write");
+    assert_eq!(cmdline.cursor, 5);
+    assert!(
+        rows[4].starts_with(":write write the buffer to a file"),
+        "hint: {}",
+        rows[4]
+    );
+    let grid = tui.grid(60, 5);
+    assert_eq!(grid.cursor(), Some((4, 6)));
+    assert_eq!(
+        grid.cell(4, 7).unwrap().style.fg,
+        rvim_term::Color::Ansi(245)
+    );
+    assert_eq!(grid.cell(4, 6).unwrap().ch, ' ');
+
+    let rows = screen(&mut tui, "<Left>", 60, 5);
+    let cmdline = tui.cmdline.as_ref().unwrap();
+    assert_eq!(cmdline.text, "write");
+    assert_eq!(cmdline.cursor, 4);
+    assert!(rows[4].starts_with(":write "));
+    let grid = tui.grid(60, 5);
+    assert_eq!(grid.cursor(), Some((4, 5)));
+    assert_eq!(grid.cell(4, 5).unwrap().ch, 'e');
+
+    let rows = screen(&mut tui, "<Esc>:wri", 60, 5);
+    assert_eq!(rows[4], ":wri");
+    assert_eq!(tui.cmdline.as_ref().unwrap().cursor, 3);
+
+    let rows = screen(&mut tui, "<Esc>:w ", 60, 5);
+    assert!(
+        rows[4].starts_with(":w  write the buffer to a file"),
+        "abbreviation closed by a space: {}",
+        rows[4]
+    );
+    assert_eq!(tui.cmdline.as_ref().unwrap().text, "w ");
+    assert_eq!(tui.cmdline.as_ref().unwrap().cursor, 2);
+    assert_eq!(tui.grid(60, 5).cursor(), Some((4, 3)));
+
+    let rows = screen(&mut tui, "<Esc>/write", 60, 5);
+    assert_eq!(rows[4], "/write");
+    assert_eq!(tui.cmdline.as_ref().unwrap().cursor, 5);
+
+    let rows = screen(&mut tui, "<Esc>:echo 7<CR>", 60, 5);
+    assert_eq!(rows[4], "7");
+}
 
 #[test]
 fn command_line_history_recalls_previous_lines() {

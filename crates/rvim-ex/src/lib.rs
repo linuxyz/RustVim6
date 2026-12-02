@@ -8,6 +8,7 @@
 pub mod addr;
 pub mod autodispatch;
 pub mod cmd_table;
+pub mod describe;
 pub mod errorformat;
 pub mod exec;
 pub mod gui_font;
@@ -42,6 +43,7 @@ pub mod table;
 pub mod version;
 pub mod wildcard;
 
+pub use describe::command_description;
 pub use exec::{ExOutcome, run_command, run_command_ctx, run_line, run_line_ctx, run_line_with};
 pub use parser::{ParsedEx, Range, parse_line};
 pub use table::{AddrKind, Cmd, ExFlags};
