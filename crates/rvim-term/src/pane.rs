@@ -132,6 +132,9 @@ pub struct CmdlineText {
     pub text: String,
     /// Cursor position inside `text`, as a char index.
     pub cursor: usize,
+    /// Dim description of a finished Ex command. Drawn after `text` and not
+    /// included in the cursor column.
+    pub hint: String,
 }
 
 /// Wildmenu row contents.
@@ -252,6 +255,15 @@ pub fn render_layout(model: &ScreenLayout, cols: usize, rows: usize, theme: &The
             // is one stored scalar.
             let cursor_display = expand_cells(&prefix, model.tabstop).len();
             grid.put(bottom, 0, &text, theme.cmdline);
+            // The hint sits one cell past the typed line, so the cursor stays
+            // on the insertion point and is never moved onto the description.
+            if !cmdline.hint.is_empty() {
+                let typed_width = expand_cells(&text, model.tabstop).len();
+                let hint_col = typed_width.saturating_add(1);
+                if hint_col < cols {
+                    grid.put(bottom, hint_col, &cmdline.hint, theme.cmdline_hint);
+                }
+            }
             grid.set_cursor(Some((bottom, cursor_display.min(cols.saturating_sub(1)))));
         }
         None => {
@@ -566,6 +578,7 @@ mod tests {
                 prompt: ':',
                 text: "漢字".to_string(),
                 cursor: 1,
+                hint: String::new(),
             }),
             tabstop: 8,
             ..Default::default()
@@ -573,6 +586,50 @@ mod tests {
         let grid = render_layout(&model, 10, 5, &Theme::default());
         assert_eq!(grid.row_text(4), ":漢字");
         assert_eq!(grid.cursor(), Some((4, 3)));
+    }
+
+    #[test]
+    fn command_hint_is_drawn_after_the_text_and_leaves_the_cursor() {
+        let theme = Theme::default();
+        let model = ScreenLayout {
+            panes: vec![text_pane(0, 4, 40)],
+            cmdline: Some(CmdlineText {
+                prompt: ':',
+                text: "write".to_string(),
+                cursor: 5,
+                hint: "write the buffer to a file".to_string(),
+            }),
+            tabstop: 8,
+            ..Default::default()
+        };
+        let grid = render_layout(&model, 40, 5, &theme);
+        assert_eq!(grid.cursor(), Some((4, 6)), "cursor stays after :write");
+        assert_eq!(
+            grid.cell(4, 6).map(|cell| cell.ch),
+            Some(' '),
+            "the cell under the cursor is the gap, not the hint"
+        );
+        assert_eq!(grid.cell(4, 7).map(|cell| cell.ch), Some('w'));
+        assert_eq!(
+            grid.cell(4, 7).map(|cell| cell.style),
+            Some(theme.cmdline_hint)
+        );
+        assert_eq!(grid.cell(4, 1).map(|cell| cell.style), Some(theme.cmdline));
+        assert!(grid.row_text(4).starts_with(":write write the buffer"));
+
+        let mut moved = model;
+        let cmdline = moved.cmdline.as_mut().unwrap();
+        cmdline.text = "write file".to_string();
+        cmdline.cursor = 2;
+        let grid = render_layout(&moved, 40, 5, &theme);
+        assert_eq!(grid.cursor(), Some((4, 3)));
+        assert_eq!(grid.cell(4, 3).map(|cell| cell.ch), Some('i'));
+        assert!(grid.row_text(4).starts_with(":write file "));
+        assert_eq!(
+            grid.cell(4, 3).map(|cell| cell.style),
+            Some(theme.cmdline),
+            "the hint does not restyle the cursor cell"
+        );
     }
 
     #[test]

@@ -1833,10 +1833,20 @@ impl Tui {
             panes.push(self.pane_for(id, rect, tabstop, id == current, &syntax));
         }
         let message = self.message.clone();
-        let cmdline = self.cmdline.as_ref().map(|c| CmdlineText {
-            prompt: c.prompt,
-            text: c.text.clone(),
-            cursor: c.cursor,
+        let cmdline = self.cmdline.as_ref().map(|c| {
+            let hint = if c.prompt == ':' {
+                rvim_ex::command_description(&c.text)
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                String::new()
+            };
+            CmdlineText {
+                prompt: c.prompt,
+                text: c.text.clone(),
+                cursor: c.cursor,
+                hint,
+            }
         });
         let wildmenu = self
             .wildmenu
@@ -1883,6 +1893,11 @@ impl Tui {
         self.theme = Theme {
             text: normal,
             cmdline: normal,
+            cmdline_hint: Style {
+                fg: Color::Ansi(245),
+                bg: normal.bg,
+                ..Style::NORMAL
+            },
             message: normal,
             status: style("StatusLine", defaults.status),
             status_nc: style("StatusLineNC", defaults.status_nc),

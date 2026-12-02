@@ -496,6 +496,50 @@ fn normalize_command_word(word: &str) -> String {
     }
 }
 
+/// Canonical name of the Ex command word once the user has finished typing it.
+///
+/// The word counts as finished when it is the command's full name, a
+/// non-letter follows it (space, `!`, `|`, `/`, …), or a `:delete` flag
+/// (`:dl`, `:dp`) has already closed the word. A bare abbreviation such as
+/// `:w` is still open, so callers can keep the hint hidden until the command
+/// word itself is complete.
+pub(crate) fn complete_command_name(line: &str) -> Option<&'static str> {
+    let cleaned = line.trim_start_matches('\u{feff}');
+    let mut p = Parser::new(cleaned, 1);
+    p.skip_ws();
+    while p.peek() == Some(':') {
+        p.pos += 1;
+    }
+    p.parse_range().ok()?;
+    let mut command = p.parse_command();
+    if command.len() == 2 && command.starts_with('k') && command.as_bytes()[1].is_ascii_alphabetic()
+    {
+        // ":ka" is the one-letter command plus a mark name.
+        p.pos -= 1;
+        command = "k".to_string();
+    }
+    let delimited = match p.peek() {
+        None => false,
+        Some(c) if c.is_ascii_alphabetic() => false,
+        Some(_) => true,
+    };
+    let typed = command.clone();
+    let (shortened, flag) = delete_flag_quirk(&command);
+    command = normalize_command_word(shortened);
+    if command == "fina" {
+        command = "finally".to_string();
+    }
+    if command.is_empty() {
+        return None;
+    }
+    let cmd = lookup(&command)?;
+    if typed == cmd.name || delimited || flag.is_some() {
+        Some(cmd.name)
+    } else {
+        None
+    }
+}
+
 /// Parse a full (comment-stripped) Ex line.
 pub fn parse_line(line: &str, total_lines: usize) -> VimResult<ParsedEx> {
     // A UTF-8 BOM at the start of a sourced script must not become part of the

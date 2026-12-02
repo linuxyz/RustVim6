@@ -55,6 +55,9 @@ pub struct Theme {
     pub text: Style,
     pub status: Style,
     pub cmdline: Style,
+    /// Dim description painted after a finished `:` command. Not part of the
+    /// editable text, and never used to place the cursor.
+    pub cmdline_hint: Style,
     pub message: Style,
     pub wildmenu: Style,
     pub wildmenu_selected: Style,
@@ -79,6 +82,10 @@ impl Default for Theme {
             text: Style::NORMAL,
             status: Style::REVERSE,
             cmdline: Style::NORMAL,
+            cmdline_hint: Style {
+                fg: Color::Ansi(245),
+                ..Style::NORMAL
+            },
             message: Style::NORMAL,
             wildmenu: Style::NORMAL,
             wildmenu_selected: Style {
