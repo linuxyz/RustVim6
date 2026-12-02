@@ -304,18 +304,22 @@ g:m = n % -1
 }
 
 #[test]
-fn shifts_parse_and_stay_with_addition() {
+fn shifts_bind_looser_than_addition_and_multiplication() {
     let (env, result) = run(r#"vim9script
 g:shifted = 1 << 3
 g:add_first = 1 + 2 << 3
-g:shift_first = 1 << 2 + 3
+g:shift_right = 1 << 2 + 3
+g:shift_mul = 1 << 2 * 3
+g:mul_left = 2 * 3 << 1
 g:wide = 1 << 64
 g:logical = -1 >> 1
 "#);
     result.unwrap();
     assert_eq!(global(&env, "shifted"), "8");
     assert_eq!(global(&env, "add_first"), "24");
-    assert_eq!(global(&env, "shift_first"), "7");
+    assert_eq!(global(&env, "shift_right"), "32");
+    assert_eq!(global(&env, "shift_mul"), "64");
+    assert_eq!(global(&env, "mul_left"), "12");
     assert_eq!(global(&env, "wide"), "0");
     assert_eq!(global(&env, "logical"), i64::MAX.to_string());
     let (_, result) = run("vim9script\ng:x = 1 << -1\n");

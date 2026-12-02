@@ -832,8 +832,10 @@ mod tests {
     #[test]
     fn shifts_are_logical_and_stop_at_the_word_width() {
         assert_eq!(ev("1 << 3").to_number(), 8);
+        // Shifts are expr5: looser than + and *, so the arithmetic binds first.
         assert_eq!(ev("1 + 2 << 3").to_number(), 24);
-        assert_eq!(ev("1 << 2 + 3").to_number(), 7);
+        assert_eq!(ev("1 << 2 + 3").to_number(), 32);
+        assert_eq!(ev("1 << 2 * 3").to_number(), 64);
         assert_eq!(ev("2 * 3 << 1").to_number(), 12);
         assert_eq!(ev("8 >> 1").to_number(), 4);
         assert_eq!(ev("-1 >> 1").to_number(), i64::MAX);
