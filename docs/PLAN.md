@@ -246,7 +246,9 @@ M0 脚手架 ─► M1 Headless 编辑内核 ─► M2 Ex 命令体系 ─► M3
 - 性质测试：文档模型随机操作序列（插入/删除/撤销）后，重做结果必须等于直接序列结果（undo/redo 一致性）。
 
 ### CI 矩阵
-`.github/workflows/build.yml` 两个作业（windows-x64 / linux-x64）先跑依赖白名单（`scripts/ci.ps1 -AllowlistOnly`）、`cargo build --release --locked` 与打包；拉取 Vim runtime 后的真实门禁为：Windows 依次 `cargo fmt --all -- --check` → `cargo clippy --offline --all-targets -- -D warnings` → `cargo test --offline` → `cargo run --offline -q -p rvim-tools -- coverage --check`；Linux 同样跑 fmt/clippy/test，但 `cargo test` 暂设 `continue-on-error: true`（套件从未在 Linux 上跑过，转绿后改为必过），fmt/clippy 仍为必过。CI 不跑完整的 `scripts/ci.ps1` 门禁，也不跑 smoke——`scripts/ci.ps1` 才是完整本地门禁：fmt、clippy、测试、依赖白名单、coverage、smoke。
+`.github/workflows/build.yml` 两个作业（windows-x64 / linux-x64）都先跑 `scripts/ci.ps1 -AllowlistOnly`（依赖白名单 + 机器路径门禁）、`cargo build --release --locked`，再拉取 Vim runtime 并执行同样的门禁：`cargo fmt --all -- --check` → `cargo clippy --offline --all-targets -- -D warnings` → `cargo test --offline --no-fail-fast` → 打包与打包后 help smoke。Windows 额外执行 `cargo run --offline -q -p rvim-tools -- coverage --check`。两个平台的测试都是必过项；测试失败时 `scripts/ci-annotate.ps1` 把失败测试名与 panic 文本发成 workflow annotation，`test-output.txt` 作为 artifact 上传（作业日志需要登录，注解与 artifact 不需要）。
+
+本地门禁分两层：`scripts/ci.ps1` 是完整的本地门禁（fmt、clippy、测试、依赖白名单、路径门禁、coverage、smoke）；`scripts/ci-simulate.ps1` 在“接近 runner”的条件下重放 CI 门禁——仅含 tracked 文件的干净 checkout、空的 TEMP、去掉 vim/patch 等开发工具的 PATH、尽量跨盘的目录布局、`--no-fail-fast`，用于推送前预演（首轮 CI 的 8 次红灯正是这类环境差异，见 docs/compat_deviations.md 的工程记录）。
 
 ---
 

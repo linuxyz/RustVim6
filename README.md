@@ -38,6 +38,7 @@ Known deviations are enumerated in [docs/compat_deviations.md](docs/compat_devia
 pwsh -File scripts/fetch-reference.ps1   # fetch the Vim baseline (not versioned, ~57 MB)
 cargo build          # fetches memmap2, and winapi on Windows, the first time
 cargo test
+pwsh -File scripts/ci-simulate.ps1   # optional: the CI gates under runner-like conditions
 
 target\debug\rvim.exe file.txt          # interactive TUI
 target\debug\rvim.exe --keys ':split<CR>Vjzf<CR>' --cols 60 --rows 16 file.txt   # scripted frame dump

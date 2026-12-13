@@ -54,6 +54,14 @@ jobs:
             exit 1
           }
 
+      - name: Upload test output on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output-windows
+          path: test-output.txt
+          if-no-files-found: ignore
+
       - name: Coverage check
         shell: pwsh
         # On failure, regenerate and publish the diff as an annotation: the
@@ -119,6 +127,14 @@ jobs:
             pwsh -NoProfile -File scripts/ci-annotate.ps1 test-output.txt
             exit 1
           }
+
+      - name: Upload test output on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output-linux
+          path: test-output.txt
+          if-no-files-found: ignore
 
       - name: Package
         shell: pwsh
