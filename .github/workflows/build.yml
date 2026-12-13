@@ -55,7 +55,17 @@ jobs:
           }
 
       - name: Coverage check
-        run: cargo run --offline -q -p rvim-tools -- coverage --check
+        shell: pwsh
+        # On failure, regenerate and publish the diff as an annotation: the
+        # job log needs a signed-in session, the annotation does not.
+        run: |
+          cargo run --offline -q -p rvim-tools -- coverage --check
+          if ($LASTEXITCODE -ne 0) {
+            cargo run --offline -q -p rvim-tools -- coverage
+            $diff = (git diff -- docs/COVERAGE.md) -join ' | '
+            Write-Host "::error::COVERAGE.md drift: $diff"
+            exit 1
+          }
 
       - name: Package
         shell: pwsh

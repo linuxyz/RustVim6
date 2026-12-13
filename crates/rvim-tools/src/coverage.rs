@@ -224,6 +224,10 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
     let path = root.join("docs/COVERAGE.md");
     if check {
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        // A checkout with autocrlf converts the file to CRLF; the generated
+        // document is always LF, and a line-ending difference is not a stale
+        // table.
+        let existing = existing.replace("\r\n", "\n");
         if existing != rendered {
             return Err(format!(
                 "{} is out of date; run `cargo run -p rvim-tools -- coverage`",
