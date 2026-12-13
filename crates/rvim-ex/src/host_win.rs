@@ -748,7 +748,7 @@ fn vcol_range(line: &str, char_idx: usize, tabstop: usize, off: i64) -> (i64, i6
 }
 
 fn opt_tabstop(ed: &Editor) -> usize {
-    ed.options.num_or("tabstop", 8).max(1) as usize
+    ed.opt_num("tabstop", 8).max(1) as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -1546,7 +1546,7 @@ fn split_option_list(value: &str) -> Vec<String> {
 /// The `tags` files that exist, in search order: `(name as written, path)`.
 /// Files reached through more than one `'tags'` entry are reported once.
 fn tag_files(ed: &Editor) -> Vec<(String, PathBuf)> {
-    let option = ed.options.str_or("tags", "");
+    let option = ed.opt_str("tags", "");
     // 'tags' is not in the M1 option table yet: fall back to Vim's default.
     let value = if option.trim().is_empty() {
         "./tags,tags".to_string()

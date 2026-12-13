@@ -84,7 +84,7 @@ fn option_parts(value: &str) -> Vec<String> {
 /// Files reached through more than one entry are reported once, like
 /// `get_tagfname()` does.
 pub fn tag_files(ed: &Editor) -> Vec<(String, PathBuf)> {
-    let option = ed.options.str_or("tags", "tags");
+    let option = ed.opt_str("tags", "tags");
     // Vim's compiled-in default is "tags"; keep it when the option is empty.
     let value = if option.trim().is_empty() {
         "tags".to_string()
@@ -204,7 +204,7 @@ pub fn find_tags(ed: &Editor, name: &str) -> Vec<TagEntry> {
     if name.is_empty() {
         return Vec::new();
     }
-    let ignore_case = ed.options.bool_or("ignorecase", false);
+    let ignore_case = ed.opt_bool("ignorecase", false);
     find_tags_where(ed, |candidate| {
         if ignore_case {
             candidate.eq_ignore_ascii_case(name)

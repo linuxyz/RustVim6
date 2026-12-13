@@ -539,7 +539,7 @@ struct RuntimeFlags {
 }
 
 fn pack_paths(ed: &Editor) -> Vec<PathBuf> {
-    let value = ed.options.str_or("packpath", "");
+    let value = ed.opt_str("packpath", "");
     let paths: Vec<PathBuf> = value
         .split(',')
         .filter(|p| !p.is_empty())

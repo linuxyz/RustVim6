@@ -114,7 +114,7 @@ fn filetype_vim_detects_a_python_file() {
     let mut s = Session::new();
     s.ex("filetype on").unwrap();
     s.ex(&format!("e {}", path.display())).unwrap();
-    assert_eq!(s.editor.options.str_or("filetype", ""), "python");
+    assert_eq!(s.editor.opt_str("filetype", ""), "python");
     assert!(s.report.error_count == 0, "no errors expected");
     let _ = std::fs::remove_file(&path);
 }

@@ -298,7 +298,7 @@ pub fn addsub_region(
     add: bool,
     amount: u64,
 ) -> VimResult<bool> {
-    let formats = FormatFlags::from_option(&ed.options.str_or("nrformats", "bin,hex"));
+    let formats = FormatFlags::from_option(&ed.opt_str("nrformats", "bin,hex"));
     let text = ed.buffer(ed.current_bufnr())?.line_str(line)?.to_string();
     let end = to.min(text.len());
     if from >= end {
@@ -368,7 +368,7 @@ pub fn addsub_region(
 ///
 /// Returns false when there is no number at or after the cursor (vim beeps).
 pub fn addsub(ed: &mut Editor, add: bool, count: u64) -> VimResult<bool> {
-    let formats = FormatFlags::from_option(&ed.options.str_or("nrformats", "bin,hex"));
+    let formats = FormatFlags::from_option(&ed.opt_str("nrformats", "bin,hex"));
     let line = ed.current_line();
     let col = ed.cursor().col;
     let Some(found) = find_number(&line, col, &formats) else {

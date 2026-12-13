@@ -824,6 +824,73 @@ fn defs() -> Vec<OptDef> {
 
 /// Options with window scope (`optiondefs.h` P_WIN): `:setlocal` stores them on
 /// the current window, and every window keeps its own value (M5).
+/// Options with buffer scope (`optiondefs.h` P_BUF): `:setlocal` stores them on
+/// the current buffer, and every buffer keeps its own value.
+///
+/// `'filetype'` is the one that used to leak: `:setf python` wrote a single
+/// global value, so the next `:e other.txt` still reported `python` and
+/// highlighted the wrong language.
+pub const BUFFER_LOCAL: &[&str] = &[
+    "autoindent",
+    "binary",
+    "bomb",
+    "buftype",
+    "cindent",
+    "cinkeys",
+    "cinoptions",
+    "cinwords",
+    "comments",
+    "commentstring",
+    "completefunc",
+    "cryptmethod",
+    "define",
+    "endofline",
+    "errorformat",
+    "expandtab",
+    "fileencoding",
+    "fileformat",
+    "filetype",
+    "fixendofline",
+    "formatexpr",
+    "formatoptions",
+    "include",
+    "includeexpr",
+    "indentexpr",
+    "indentkeys",
+    "iskeyword",
+    "key",
+    "keywordprg",
+    "makeprg",
+    "modifiable",
+    "omnifunc",
+    "path",
+    "readonly",
+    "shiftwidth",
+    "smartindent",
+    "softtabstop",
+    "spell",
+    "spellcapcheck",
+    "spellfile",
+    "spelllang",
+    "suffixesadd",
+    "swapfile",
+    "syntax",
+    "tabstop",
+    "tags",
+    "textwidth",
+    "undofile",
+];
+
+/// True when `name` (canonical or short) names a buffer-local option.
+pub fn is_buffer_local(name: &str) -> bool {
+    match Options::canonical(name) {
+        Ok(canon) => BUFFER_LOCAL.contains(&canon.as_str()),
+        Err(_) => false,
+    }
+}
+
+/// Options with window scope (`optiondefs.h` P_WIN): `:setlocal` stores them on
+/// the current window, and every window keeps its own value (M5).
 pub const WINDOW_LOCAL: &[&str] = &[
     "breakindent",
     "colorcolumn",
@@ -831,11 +898,6 @@ pub const WINDOW_LOCAL: &[&str] = &[
     "cursorcolumn",
     "cursorline",
     "diff",
-    "binary",
-    "bomb",
-    "buftype",
-    "endofline",
-    "fixendofline",
     "foldcolumn",
     "foldenable",
     "foldexpr",
@@ -855,24 +917,8 @@ pub const WINDOW_LOCAL: &[&str] = &[
     "scrolloff",
     "sidescrolloff",
     "signcolumn",
-    "cindent",
-    "cinkeys",
-    "cryptmethod",
-    "key",
-    "cinoptions",
-    "cinwords",
-    "indentexpr",
-    "indentkeys",
-    "smartindent",
-    "spell",
-    "spellfile",
-    "spelllang",
-    "modifiable",
     "spelloptions",
     "spellsuggest",
-    "swapfile",
-    "tags",
-    "undofile",
     "winfixheight",
     "winfixwidth",
     "winminheight",

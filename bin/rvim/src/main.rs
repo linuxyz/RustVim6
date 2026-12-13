@@ -59,6 +59,10 @@ struct Cli {
     user_vimrc: Option<PathBuf>,
     /// `--clean`: skip vimrc and plugin loading.
     clean: bool,
+    /// `-R`: open every file read-only ('readonly').
+    readonly: bool,
+    /// `-Z`: restricted mode (shell commands are refused).
+    restricted: bool,
     /// `--script {file}`: replay key notation headlessly and dump the screen.
     script: Option<PathBuf>,
     /// `--keys {notation}`: replay key notation given inline.
@@ -85,6 +89,8 @@ fn parse_args(argv: &[String]) -> Result<Cli, String> {
         show_version: false,
         user_vimrc: None,
         clean: false,
+        readonly: false,
+        restricted: false,
         script: None,
         keys: None,
         cols: 80,
@@ -94,8 +100,14 @@ fn parse_args(argv: &[String]) -> Result<Cli, String> {
     let mut i = 0;
     while i < argv.len() {
         let arg = &argv[i];
+        // "--" ends option processing: everything after it is a file name, so
+        // `rvim -- -weird-name.txt` opens the file instead of dropping the flag.
+        if arg == "--" {
+            cli.files.extend(argv[i + 1..].iter().map(PathBuf::from));
+            break;
+        }
         match arg.as_str() {
-            "--version" | "-v" => cli.show_version = true,
+            "--version" => cli.show_version = true,
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -114,9 +126,9 @@ fn parse_args(argv: &[String]) -> Result<Cli, String> {
             "-o" => cli.split_files = Some(SplitKind::Horizontal),
             "-O" => cli.split_files = Some(SplitKind::Vertical),
             "-i" => {
+                i += 1;
                 let value = argv.get(i).ok_or("-i requires a file name")?;
                 cli.viminfo = Some(PathBuf::from(value));
-                i += 1;
             }
             "-u" => {
                 i += 1;
@@ -134,6 +146,10 @@ fn parse_args(argv: &[String]) -> Result<Cli, String> {
                 cli.user_vimrc = None;
             }
             "--gui" | "-g" => cli.gui = true,
+            // -R opens every file read-only; -Z enables restricted mode (both
+            // are real behaviours in Vim, not compatibility no-ops).
+            "-R" => cli.readonly = true,
+            "-Z" => cli.restricted = true,
             "--cmd" => {
                 i += 1;
                 let value = argv.get(i).ok_or("--cmd requires an argument")?;
@@ -173,11 +189,13 @@ fn parse_args(argv: &[String]) -> Result<Cli, String> {
                 let value = argv.get(i).ok_or("-s requires a script file")?;
                 cli.scriptin = Some(PathBuf::from(value));
             }
-            // Accepted, no-op compatibility flags
+            // Accepted, no-op compatibility flags. `-v` is Vim's "Vi-compatible
+            // mode", which RustVim rejects at run time anyway (`:set compatible`
+            // is an error), so it is not the version flag it used to be.
             "-U" => {
                 i += 1; // consume the gvimrc value (no GUI in M1/M2)
             }
-            "--noplugin" | "-N" | "-n" | "-Z" | "--not-a-term" | "--nofork" => {}
+            "--noplugin" | "-N" | "-n" | "-v" | "--not-a-term" | "--nofork" => {}
             "-c" => {
                 i += 1;
                 cli.commands.push(QueuedCmd::Ex(
@@ -210,6 +228,22 @@ fn parse_args(argv: &[String]) -> Result<Cli, String> {
         i += 1;
     }
     Ok(cli)
+}
+
+/// Vim's file-write status line, e.g. `"a.txt" 12L, 345B written`.
+fn is_write_status(line: &str) -> bool {
+    line.starts_with('"') && line.ends_with("written")
+}
+
+/// An `E123:` / `W12:` diagnostic (Vim sends these to stderr, and `-es` drops
+/// them entirely).
+fn is_error_message(line: &str) -> bool {
+    let mut chars = line.chars();
+    if !matches!(chars.next(), Some('E') | Some('W')) {
+        return false;
+    }
+    let digits = chars.by_ref().take_while(char::is_ascii_digit).count();
+    digits > 0 && line.contains(": ")
 }
 
 fn print_help() {
@@ -252,7 +286,33 @@ fn main() -> ExitCode {
     // and each interpreted call frame is large in a debug build. Run the whole
     // editor on a thread with a roomy stack so recursion hits the E132 guard
     // instead of overflowing the native stack (userfunc.c:2536-2544).
-    rvim_ex::script::run_with_deep_stack(run)
+    rvim_ex::script::run_with_deep_stack(|| {
+        install_panic_hook();
+        // A Rust panic is an internal error: report it from the panic hook but
+        // exit like Vim (1) instead of Rust's 101, and never leave the terminal
+        // in the alternate screen with the cursor hidden.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(code) => code,
+            Err(_) => ExitCode::from(1),
+        }
+    })
+}
+
+/// Make a panic that unwinds out of the TUI restore the terminal.
+///
+/// The TUI's cleanup only runs on the success path (there is no `Drop` guard),
+/// so a panic would otherwise leave the alternate screen active and the cursor
+/// hidden. Writing the reset sequence is best effort: a closed stdout must not
+/// panic again while unwinding.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write as _;
+        let mut out = std::io::stdout();
+        let _ = out.write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = out.flush();
+        previous(info);
+    }));
 }
 
 fn run() -> ExitCode {
@@ -271,6 +331,15 @@ fn run() -> ExitCode {
 
     let mut session = Session::new();
     session.editor.exmode = cli.exmode || cli.silent_ex;
+    session.editor.restricted = cli.restricted;
+    if cli.readonly {
+        // 'readonly' is checked before every write (see Editor::write_current),
+        // so setting the global value makes every opened file read-only the way
+        // `vim -R` does; `:w!` still overrides.
+        if let Err(e) = session.ex("setglobal readonly") {
+            eprintln!("rvim: cannot set 'readonly': {e}");
+        }
+    }
 
     // --cmd arguments run before the vimrc *and* before the first file is
     // read (main.c:416).  This matters for 'key': an encrypted file must be
@@ -298,16 +367,23 @@ fn run() -> ExitCode {
     // window or diff window (main.c:2500-2560, diff.c ex_diffsplit).
     if cli.files.len() > 1 {
         for path in cli.files.iter().skip(1) {
-            let escaped = path.display().to_string().replace(' ', "\\ ");
-            // vimdiff (-d) lays the files out side by side like :vertical split.
-            let command = if cli.tab_files {
-                format!("tabedit {escaped}")
+            // Split first, then open the file directly. Building `:split {path}`
+            // as an Ex string needed Vim's fnameescape (spaces, `%`, `#`, `|`,
+            // `"`) and nothing unescaped it, so `rvim a.txt "b c.txt"` tried to
+            // open a file literally named `b\ c.txt`.
+            let split_command = if cli.tab_files {
+                "tabnew"
             } else if cli.split_files == Some(SplitKind::Vertical) || cli.diff_mode {
-                format!("vsplit {escaped}")
+                "vsplit"
             } else {
-                format!("split {escaped}")
+                "split"
             };
-            if let Err(e) = session.ex(&command) {
+            if let Err(e) = session.ex(split_command) {
+                eprintln!("rvim: {e}");
+                session.count_error();
+                continue;
+            }
+            if let Err(e) = session.open_file(path) {
                 eprintln!("rvim: {e}");
                 session.count_error();
             }
@@ -489,10 +565,23 @@ fn run() -> ExitCode {
     }
 
     // Batch output: emit message history produced by :p/:echo/:ls ...
+    // Silent Ex mode (`-es`) suppresses status messages the way Vim does (so
+    // `rvim -es -c w` prints nothing), and errors go to stderr instead of
+    // polluting the script's stdout.
     for line in session.message_history() {
-        if !line.is_empty() {
-            println!("{line}");
+        if line.is_empty() {
+            continue;
         }
+        if cli.silent_ex {
+            if is_write_status(line) {
+                continue;
+            }
+            if is_error_message(line) {
+                eprintln!("{line}");
+                continue;
+            }
+        }
+        println!("{line}");
     }
 
     session.sync_errors();

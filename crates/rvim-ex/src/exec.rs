@@ -666,13 +666,7 @@ pub fn run_command_ctx(
             Ok(ExOutcome::Continue)
         }
         "bdelete" => {
-            let id = if p.args.is_empty() {
-                ed.current_bufnr()
-            } else {
-                p.args
-                    .parse::<i32>()
-                    .map_err(|_| VimError::invalid_argument("buffer number"))?
-            };
+            let id = crate::handlers_edit::resolve_buffer_spec(ed, &p.args)?;
             if ed.buffer_count() <= 1 {
                 return Err(VimError::new("E516", "No buffers were deleted".to_string()));
             }
@@ -753,7 +747,10 @@ pub fn run_command_ctx(
         "packadd" | "packloadall" | "behave" | "legacy" | "mode" | "aunmenu" | "menutranslate"
         | "tlunmenu" | "open" => crate::handlers_compat::cmd_compat_noop(ed, p, def.name),
         "sleep" => crate::handlers_compat::cmd_sleep(ed, env, state, p),
-        "terminal" => crate::m7::cmd_terminal(ed, env, state, p),
+        "terminal" => {
+            check_restricted(ed)?;
+            crate::m7::cmd_terminal(ed, env, state, p)
+        }
         "noautocmd" => {
             if p.args.trim().is_empty() {
                 return Err(VimError::new("E471", "Argument required"));
@@ -779,7 +776,11 @@ pub fn run_command_ctx(
             crate::handlers_fold::cmd_fold(ed, env, state, p, def.name)
         }
         "nohlsearch" => {
-            ed.search_pattern.clear();
+            // Vim only stops *highlighting* the last pattern; the pattern
+            // itself stays usable by `n`, `:s//` and `/` recall. RustVim does
+            // not paint search matches yet, so there is nothing to suppress —
+            // but clearing `search_pattern` here used to make `n` and `:s//`
+            // fail with E35.
             Ok(ExOutcome::Continue)
         }
         "put" => cmd_put(ed, env, state, p),
@@ -887,10 +888,38 @@ pub fn run_command_ctx(
             Ok(ExOutcome::Continue)
         }
         "marks" => {
-            ed.messages.info(
-                "marks: local a-z / global A-Z storage ready (normal-mode m{a-z} supported)"
-                    .to_string(),
-            );
+            // Vim prints a table: "mark line  col file/text" followed by one row
+            // per mark (mark.c:4125-4190, ex_marks()).
+            let bufnr = ed.current_bufnr();
+            let mut rows = vec!["mark line  col file/text".to_string()];
+            for (name, pos) in ed.marks.local_marks(bufnr) {
+                let text = ed
+                    .current_buffer()
+                    .line_str(pos.line)
+                    .unwrap_or("")
+                    .to_string();
+                rows.push(format!(
+                    "{name:>4} {:>4} {:>4} {}",
+                    pos.line + 1,
+                    pos.col,
+                    text
+                ));
+            }
+            for (name, mark) in ed.marks.global_marks() {
+                let file = ed
+                    .buffer(mark.bufnr)
+                    .map(|b| b.display_name().to_string())
+                    .unwrap_or_default();
+                rows.push(format!(
+                    "{name:>4} {:>4} {:>4} {}",
+                    mark.pos.line + 1,
+                    mark.pos.col,
+                    file
+                ));
+            }
+            for row in rows {
+                ed.messages.info(row);
+            }
             Ok(ExOutcome::Continue)
         }
         "registers" | "reg" | "display" => {
@@ -930,11 +959,9 @@ pub fn run_command_ctx(
         "bwipeout" => {
             // ":bw!" also closes the window showing that buffer (ex_docmd.c
             // ex_bunload/window_close), which the Vim9 test helpers rely on.
-            let id = if p.args.trim().is_empty() {
-                ed.current_bufnr()
-            } else {
-                p.args.trim().parse::<i32>().unwrap_or(ed.current_bufnr())
-            };
+            // The argument may be a name as well as a number; it must not fall
+            // back to the current buffer (that wiped the wrong buffer).
+            let id = crate::handlers_edit::resolve_buffer_spec(ed, p.args.trim())?;
             if ed.current_bufnr() == id && ed.window_count() > 1 {
                 ed.close_current_window(true)?;
             }
@@ -962,7 +989,10 @@ pub fn run_command_ctx(
                 exit_code: 0,
             })
         }
-        "stop" | "suspend" => crate::handlers_edit::cmd_stop(ed, p),
+        "stop" | "suspend" => {
+            check_restricted(ed)?;
+            crate::handlers_edit::cmd_stop(ed, p)
+        }
         "messages" => {
             let history = ed.messages.history().to_vec();
             for line in history {
@@ -998,7 +1028,10 @@ pub fn run_command_ctx(
             }
             Ok(ExOutcome::Continue)
         }
-        "!" => cmd_shell(ed, p),
+        "!" => {
+            check_restricted(ed)?;
+            cmd_shell(ed, p)
+        }
         other if crate::handlers_map::is_map_command(other) => {
             crate::handlers_map::map_command(ed, p)
         }
@@ -1288,7 +1321,7 @@ fn cmd_read(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
     if p.args.is_empty() {
         return Err(VimError::range_required());
     }
-    let key = ed.options.str_or("key", "");
+    let key = ed.opt_str("key", "");
     let path = PathBuf::from(p.args.trim());
     let lines = rvim_buffer::fileio::read_logical_lines(&path, &key)
         .map_err(|e| VimError::new(e.code, e.message))?
@@ -1617,7 +1650,7 @@ fn substitute_lines_impl(
     ignorecase: Option<bool>,
     previous_replacement: &str,
 ) -> VimResult<usize> {
-    let ignorecase = ignorecase.unwrap_or_else(|| ed.options.bool_or("ignorecase", false));
+    let ignorecase = ignorecase.unwrap_or_else(|| ed.opt_bool("ignorecase", false));
     // One ":s" command is one undo step even across many lines (undo.c u_sync()
     // runs once per Ex command, not per edited line).
     ed.begin_undo_block();
@@ -1696,6 +1729,16 @@ fn substitute_lines_impl(
     }
 }
 
+/// True when `:s`'s argument is a flag list for the previous substitute rather
+/// than a new `{pattern}`. Vim decides by the first character
+/// (ex_cmds.c:3721-3722): `:s g` repeats globally instead of substituting "g".
+fn is_sub_flags_only(body: &str) -> bool {
+    matches!(
+        body.chars().next(),
+        Some('0'..='9' | 'c' | 'e' | 'g' | 'r' | 'i' | 'I' | 'p' | '|' | '"')
+    )
+}
+
 fn cmd_substitute(
     ed: &mut Editor,
     env: &mut Env,
@@ -1719,6 +1762,24 @@ fn cmd_substitute(
             count: 0,
         };
         (subst, SubFlags::default(), None)
+    } else if is_sub_flags_only(body) {
+        // ":s g" / ":s gi" / ":s 3" repeat the last substitute and only change
+        // the flags. Vim decides this by the first character
+        // (ex_cmds.c:3721-3722), so "g" is a flag and not a new pattern.
+        let Some(last) = ed.last_sub.clone() else {
+            return Err(VimError::new(
+                "E33",
+                "No previous substitute regular expression".to_string(),
+            ));
+        };
+        let (flags, count) = parse_sub_flags(body)?;
+        let subst = rvim_editor::LastSubstitute {
+            pattern: last.pattern,
+            replacement: last.replacement,
+            global: flags.global,
+            count: 0,
+        };
+        (subst, flags, count)
     } else {
         let Some((pat, repl, rest)) = split_substitute(body) else {
             return Err(VimError::new(
@@ -1753,6 +1814,14 @@ fn cmd_substitute(
         };
         (subst, flags, count)
     };
+    // The engine has no look-behind; fail loudly instead of silently dropping
+    // the assertion and substituting the wrong text.
+    if rvim_viml::regex_mvp::has_unsupported_lookbehind(&subst.pattern) {
+        return Err(VimError::new(
+            "E870",
+            format!("Cannot use look-behind: {}", subst.pattern),
+        ));
+    }
     // The previous replacement is what '~' in the replacement string expands to.
     let previous_replacement = ed
         .last_sub
@@ -1772,7 +1841,7 @@ fn cmd_substitute(
     if flags.count_only {
         let ignorecase = flags
             .ignorecase
-            .unwrap_or_else(|| ed.options.bool_or("ignorecase", false));
+            .unwrap_or_else(|| ed.opt_bool("ignorecase", false));
         let mut hits = 0usize;
         for i in s..e {
             let original = ed.current_buffer().line_str(i)?.to_string();
@@ -2182,7 +2251,7 @@ fn cmd_set(ed: &mut Editor, args: &str, scope: SetScope) -> VimResult<()> {
             let canon = rvim_editor::Options::canonical(name)?;
             if (canon == "guifont" || canon == "guifontwide") && (value == "*" || value.is_empty())
             {
-                let current = ed.options.str_or(&canon, "");
+                let current = ed.opt_str(&canon, "");
                 if let Some(selected) =
                     crate::gui_font::choose_font(&current, canon == "guifontwide")
                 {
@@ -2201,7 +2270,7 @@ fn cmd_set(ed: &mut Editor, args: &str, scope: SetScope) -> VimResult<()> {
                 // ':set syntax=rust' loads the syntax immediately (optionstr.c
                 // did_set_syntax calls syntax_start).
                 "syntax" => {
-                    let value = ed.options.str_or("syntax", "");
+                    let value = ed.opt_str("syntax", "");
                     ed.set_syntax_language(&value);
                 }
                 _ => {}
@@ -2216,7 +2285,7 @@ fn cmd_set(ed: &mut Editor, args: &str, scope: SetScope) -> VimResult<()> {
         } else {
             let canon = rvim_editor::Options::canonical(token)?;
             if canon == "guifont" || canon == "guifontwide" {
-                let current = ed.options.str_or(&canon, "");
+                let current = ed.opt_str(&canon, "");
                 if let Some(selected) =
                     crate::gui_font::choose_font(&current, canon == "guifontwide")
                 {
@@ -2248,7 +2317,7 @@ fn render_option(ed: &Editor, name: &str) -> VimResult<String> {
 /// Push the global `'fileformat'` option onto the current buffer, whose own
 /// field is what `:write` uses to choose line terminators (see buffer::save).
 fn sync_buffer_fileformat(ed: &mut Editor) {
-    let ff = ed.options.str_or("fileformat", "unix");
+    let ff = ed.opt_str("fileformat", "unix");
     if let Ok(parsed) = rvim_buffer::FileFormat::parse(&ff) {
         let bufnr = ed.current_bufnr();
         // Changing 'fileformat' is a buffer-local option change, which marks the
@@ -2265,6 +2334,18 @@ fn sync_buffer_fileformat(ed: &mut Editor) {
             ed.set_modified(true);
         }
     }
+}
+
+/// Vim's restricted mode (`-Z`): shell escapes, terminals and suspending are
+/// refused with E145 (ex_docmd.c `check_restricted()`).
+fn check_restricted(ed: &Editor) -> VimResult<()> {
+    if ed.restricted {
+        return Err(VimError::new(
+            "E145",
+            "Shell commands and some functionality not allowed in restricted mode",
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_shell(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
@@ -2410,8 +2491,8 @@ mod tests {
     fn set_and_print_flow() {
         let mut ed = Editor::new();
         run_line(&mut ed, "set number tabstop=4").unwrap();
-        assert!(ed.options.bool_or("number", false));
-        assert_eq!(ed.options.num_or("tabstop", 0), 4);
+        assert!(ed.opt_bool("number", false));
+        assert_eq!(ed.opt_num("tabstop", 0), 4);
         ed.set_line_text(0, "alpha".into()).unwrap();
         run_line(&mut ed, "1p").unwrap();
         assert!(ed.messages.history().iter().any(|m| m == "alpha"));

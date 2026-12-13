@@ -70,13 +70,13 @@ fn reindent_start_char(ed: &mut Editor, ch: char) -> VimResult<()> {
     if pos.col != indent_bytes + ch.len_utf8() {
         return Ok(());
     }
-    let tabstop = ed.options.num_or("tabstop", 8).max(1) as usize;
+    let tabstop = ed.opt_num("tabstop", 8).max(1) as usize;
     let sw = {
-        let sw = ed.options.num_or("shiftwidth", 8).max(0) as usize;
+        let sw = ed.opt_num("shiftwidth", 8).max(0) as usize;
         if sw == 0 { tabstop } else { sw }
     };
-    let expandtab = ed.options.bool_or("expandtab", false);
-    let shiftround = ed.options.bool_or("shiftround", false);
+    let expandtab = ed.opt_bool("expandtab", false);
+    let shiftround = ed.opt_bool("shiftround", false);
     let cols = if ch == '#' {
         0
     } else if cindent_on {
@@ -327,13 +327,13 @@ pub fn shift_line(ed: &mut Editor, engine: &mut NormalEngine, right: bool) -> Vi
     let line_no = ed.cursor().line;
     let text = ed.current_line();
     let (sw, expandtab) = {
-        let sw = ed.options.num_or("shiftwidth", 8).max(0) as usize;
+        let sw = ed.opt_num("shiftwidth", 8).max(0) as usize;
         let sw = if sw == 0 {
-            ed.options.num_or("tabstop", 8).max(1) as usize
+            ed.opt_num("tabstop", 8).max(1) as usize
         } else {
             sw
         };
-        (sw, ed.options.bool_or("expandtab", false))
+        (sw, ed.opt_bool("expandtab", false))
     };
     let old_indent = indent_len(&text);
     let (new_text, new_indent) = if right {

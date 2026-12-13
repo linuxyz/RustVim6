@@ -555,7 +555,7 @@ impl SpellInner {
 /// True when 'spell' is enabled and the word is not known (a rare or
 /// capitalization error also counts as "bad" for this helper).
 pub fn is_bad_word(ed: &Editor, word: &str) -> bool {
-    if !ed.options.bool_or("spell", false) {
+    if !ed.opt_bool("spell", false) {
         return false;
     }
     ed.spell.word_status(ed, word) != WordStatus::Good
@@ -566,7 +566,7 @@ pub fn is_bad_word(ed: &Editor, word: &str) -> bool {
 /// Returns `(start, end, group)` with group `"SpellBad"`, `"SpellCap"` or
 /// `"SpellRare"`. Empty when 'spell' is off.
 pub fn bad_word_spans(ed: &Editor, line: &str) -> Vec<(usize, usize, String)> {
-    if !ed.options.bool_or("spell", false) {
+    if !ed.opt_bool("spell", false) {
         return Vec::new();
     }
     ed.spell.ensure_loaded(ed);
@@ -643,7 +643,7 @@ pub fn soundfold(word: &str) -> String {
 /// The entries of the 'spellfile' option (comma separated), with `~`
 /// expanded.
 pub fn spellfile_paths(ed: &Editor) -> Vec<PathBuf> {
-    split_option_list(&ed.options.str_or("spellfile", ""))
+    split_option_list(&ed.opt_str("spellfile", ""))
         .into_iter()
         .map(|entry| expand_path(&entry))
         .collect()
@@ -934,9 +934,9 @@ fn read_u24(data: &[u8], pos: &mut usize) -> Result<usize, String> {
 fn cache_key(ed: &Editor) -> String {
     format!(
         "{}\u{1}{}\u{1}{}",
-        ed.options.str_or("spelllang", ""),
-        ed.options.str_or("spellfile", ""),
-        ed.options.str_or("runtimepath", "")
+        ed.opt_str("spelllang", ""),
+        ed.opt_str("spellfile", ""),
+        ed.opt_str("runtimepath", "")
     )
 }
 
@@ -951,8 +951,8 @@ fn split_option_list(value: &str) -> Vec<String> {
 
 fn load_all(ed: &Editor, inner: &mut SpellInner) {
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let languages = split_option_list(&ed.options.str_or("spelllang", ""));
-    let runtimepath = split_option_list(&ed.options.str_or("runtimepath", ""));
+    let languages = split_option_list(&ed.opt_str("spelllang", ""));
+    let runtimepath = split_option_list(&ed.opt_str("runtimepath", ""));
     for language in &languages {
         'language: for file_name in language_file_names(language) {
             for dir in &runtimepath {
@@ -966,7 +966,7 @@ fn load_all(ed: &Editor, inner: &mut SpellInner) {
             }
         }
     }
-    for entry in split_option_list(&ed.options.str_or("spellfile", "")) {
+    for entry in split_option_list(&ed.opt_str("spellfile", "")) {
         let path = expand_path(&entry);
         let resolved = if path.is_file() {
             Some(path)

@@ -77,8 +77,32 @@ pub struct Buffer {
     lost_path: Option<PathBuf>,
     /// Shown after a save that kept the surviving lines and skipped the rest.
     write_note: Option<String>,
+    /// Identity of the file as read/written last, for Vim's W12 guard.
+    stamp: Option<FileStamp>,
     /// Last cursor position remembered for this buffer.
     pub last_cursor: Pos,
+}
+
+/// Size and modification time of a buffer's file.
+///
+/// Vim refuses to overwrite a file that changed on disk after it was read
+/// (W12) unless `!` is given. Recording this at load (and after every write)
+/// is what makes that check possible; without it a concurrent edit is silently
+/// clobbered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
 }
 
 impl Buffer {
@@ -100,6 +124,7 @@ impl Buffer {
             mapping_lost: false,
             lost_path: None,
             write_note: None,
+            stamp: None,
             last_cursor: Pos::new(0, 0),
         }
     }
@@ -133,6 +158,7 @@ impl Buffer {
                 buf.adopt(fileio::prepare_text(loaded.bytes));
                 buf.name = Some(path.to_path_buf());
                 buf.changed = false;
+                buf.stamp = FileStamp::of(path);
                 Ok((buf, loaded.method))
             }
             None => {
@@ -401,9 +427,11 @@ impl Buffer {
         }
         self.write_note = None;
         self.prepare_overwrite(path)?;
+        self.check_external_change(path, bang)?;
         fileio::write_file(path, self).inspect_err(|_| self.write_note = None)?;
         self.record_partial_write(path);
         self.name = Some(path.to_path_buf());
+        self.stamp = FileStamp::of(path);
         self.changed = false;
         Ok(())
     }
@@ -421,11 +449,43 @@ impl Buffer {
         }
         self.write_note = None;
         self.prepare_overwrite(path)?;
+        self.check_external_change(path, bang)?;
         fileio::write_file_crypt(path, self, key, method)
             .inspect_err(|_| self.write_note = None)?;
         self.record_partial_write(path);
         self.name = Some(path.to_path_buf());
+        self.stamp = FileStamp::of(path);
         self.changed = false;
+        Ok(())
+    }
+
+    /// Vim's "file changed since reading it" guard (W12).
+    ///
+    /// Only the file this buffer was read from is protected: `:w other` writes
+    /// a different path and is always allowed. `!` overrides, as in Vim.
+    fn check_external_change(&self, path: &Path, bang: bool) -> VimResult<()> {
+        if bang {
+            return Ok(());
+        }
+        let Some(recorded) = self.stamp else {
+            return Ok(());
+        };
+        if self.name.as_deref() != Some(path) {
+            return Ok(());
+        }
+        let Some(current) = FileStamp::of(path) else {
+            // The file disappeared: writing recreates it, which is harmless.
+            return Ok(());
+        };
+        if current != recorded {
+            return Err(VimError::new(
+                "W12",
+                format!(
+                    "File \"{}\" has changed since reading it (add ! to override)",
+                    path.display()
+                ),
+            ));
+        }
         Ok(())
     }
 

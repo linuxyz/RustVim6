@@ -575,9 +575,12 @@ impl Parser {
         None
     }
 
-    /// Consume an unsupported look-behind / atomic suffix so that it does not
-    /// get mistaken for literals.  These are treated as zero-width no-ops.
-    fn skip_unsupported_assertion(&mut self) -> bool {
+    /// Consume an `\@>` / `@>` atomic-group suffix.
+    ///
+    /// Atomicity only restricts backtracking inside the group, so treating it
+    /// as a zero-width no-op keeps the set of matching positions correct for
+    /// the patterns the engine supports.
+    fn skip_atomic_assertion(&mut self) -> bool {
         let offset = if self.magic == Magic::All {
             if self.peek() != Some('@') {
                 return false;
@@ -589,29 +592,55 @@ impl Parser {
             }
             1
         };
-        if self.peek_at(offset) != Some('@') {
+        if self.peek_at(offset) != Some('@') || self.peek_at(offset + 1) != Some('>') {
             return false;
         }
-        match self.peek_at(offset + 1) {
-            Some('>') => {
-                self.pos += offset + 2;
-                true
+        self.pos += offset + 2;
+        true
+    }
+
+    /// Consume a look-behind suffix (`\@<=`, `\@<!`).
+    ///
+    /// The engine has no look-behind support. Dropping the assertion made
+    /// `\(foo\)\@<=bar` compile to the literal `foobar`, so `:s` silently
+    /// rewrote the wrong text; callers now reject the pattern up front (see
+    /// [`has_unsupported_lookbehind`]) and the compiled node fails closed.
+    fn skip_look_behind_assertion(&mut self) -> bool {
+        let offset = if self.magic == Magic::All {
+            if self.peek() != Some('@') {
+                return false;
             }
-            Some('<') => {
-                if matches!(self.peek_at(offset + 2), Some('=') | Some('!')) {
-                    self.pos += offset + 3;
-                    true
-                } else {
-                    false
-                }
+            0
+        } else {
+            if self.peek() != Some('\\') {
+                return false;
             }
-            _ => false,
+            1
+        };
+        if self.peek_at(offset) != Some('@') || self.peek_at(offset + 1) != Some('<') {
+            return false;
         }
+        if !matches!(self.peek_at(offset + 2), Some('=') | Some('!')) {
+            return false;
+        }
+        self.pos += offset + 3;
+        true
     }
 
     fn parse_quantifiers(&mut self, mut node: Node) -> Node {
         loop {
-            if self.skip_unsupported_assertion() {
+            if self.skip_atomic_assertion() {
+                continue;
+            }
+            if self.skip_look_behind_assertion() {
+                // Fail closed instead of matching the wrong text. An empty
+                // class can never match, so the whole pattern stops matching
+                // (the Ex layer reports E870 first for user-visible commands).
+                node = Node::Class(Class {
+                    items: Vec::new(),
+                    negated: false,
+                    with_nl: false,
+                });
                 continue;
             }
             if let Some(positive) = self.lookahead_at() {
@@ -1895,6 +1924,41 @@ pub struct Match {
 }
 
 /// Find the first match and its capture groups.
+/// True when `pattern` uses a look-behind assertion the engine cannot honour.
+///
+/// Ex commands that mutate text or move the cursor check this first and report
+/// `E870` instead of quietly acting on a pattern that means something else.
+/// The scan understands the `\v` (very magic) prefix; the mid-pattern magic
+/// switches (`\m`, `\M`, `\V`) are not modelled, which can only cause a false
+/// negative, never a false positive on ordinary patterns.
+pub fn has_unsupported_lookbehind(pattern: &str) -> bool {
+    let very_magic = pattern.starts_with("\\v");
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = usize::from(very_magic) * 2;
+    while i < chars.len() {
+        if very_magic {
+            if chars[i] == '@'
+                && chars.get(i + 1) == Some(&'<')
+                && matches!(chars.get(i + 2), Some('=') | Some('!'))
+            {
+                return true;
+            }
+        } else if chars[i] == '\\' {
+            if chars.get(i + 1) == Some(&'@')
+                && chars.get(i + 2) == Some(&'<')
+                && matches!(chars.get(i + 3), Some('=') | Some('!'))
+            {
+                return true;
+            }
+            // Skip the escaped character so `\\@<=` (a literal backslash) is
+            // not mistaken for the operator.
+            i += 1;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn find_captures(pattern: &str, text: &str, ignore_case: bool) -> Option<Match> {
     let re = compile_cached(pattern, ignore_case);
     search(&re, text, 0, false)

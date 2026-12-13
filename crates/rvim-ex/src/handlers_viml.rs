@@ -563,11 +563,16 @@ pub fn cmd_setfiletype(
     if name.is_empty() {
         return Ok(ExOutcome::Continue);
     }
-    if !p.bang && !ed.options.str_or("filetype", "").trim().is_empty() {
+    if !p.bang && !ed.opt_str("filetype", "").trim().is_empty() {
         return Ok(ExOutcome::Continue);
     }
-    ed.options
-        .set("filetype", rvim_editor::OptValue::Str(name.to_string()))?;
+    // ':setf' sets the buffer-local 'filetype' (optionstr.c); a global write
+    // made the next edited file inherit this one's filetype.
+    ed.set_option(
+        "filetype",
+        rvim_editor::OptValue::Str(name.to_string()),
+        rvim_editor::SetScope::Local,
+    )?;
     // Setting 'filetype' triggers FileType with the filetype as the pattern.
     // vim applies it with "force", so it fires even from inside the BufRead
     // autocommand that called `:setf` (optionstr.c:2551).

@@ -135,7 +135,7 @@ fn tag_name(ed: &Editor, argument: &str) -> VimResult<String> {
 fn find_matches(ed: &Editor, name: &str) -> Vec<TagEntry> {
     match name.strip_prefix('/') {
         Some(pattern) => {
-            let ignore_case = ed.options.bool_or("ignorecase", false);
+            let ignore_case = ed.opt_bool("ignorecase", false);
             rvim_editor::tags::find_tags_where(ed, |candidate| {
                 rvim_viml::regex_mvp::is_match(pattern, candidate, ignore_case)
             })

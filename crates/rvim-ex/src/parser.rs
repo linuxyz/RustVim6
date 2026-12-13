@@ -214,7 +214,7 @@ impl Parser {
             Some(c) if c.is_ascii_digit() => {
                 let mut n = 0isize;
                 while let Some(d) = self.peek().and_then(|c| c.to_digit(10)) {
-                    n = n * 10 + d as isize;
+                    n = n.saturating_mul(10).saturating_add(d as isize);
                     self.pos += 1;
                 }
                 if n == 0 {
@@ -354,7 +354,7 @@ impl Parser {
                     let mut n = 0isize;
                     let mut got = false;
                     while let Some(d) = self.peek().and_then(|c| c.to_digit(10)) {
-                        n = n * 10 + d as isize;
+                        n = n.saturating_mul(10).saturating_add(d as isize);
                         self.pos += 1;
                         got = true;
                     }
@@ -581,6 +581,14 @@ pub fn parse_line(line: &str, total_lines: usize) -> VimResult<ParsedEx> {
         let (stem, flag) = delete_flag_quirk(&command);
         (stem.to_string(), flag)
     };
+    // Vim's one_letter_cmd(): `:sg`, `:sc`, `:si`, `:sI`, `:sr` are `:s` with
+    // that letter as the substitute flag, not a different command. The flag is
+    // appended to the arguments below so `:sg/pat/repl/` becomes
+    // `:s/pat/repl/g`.
+    let one_letter_sub_flag = match shortened.as_str() {
+        "sc" | "sg" | "si" | "sI" | "sr" => shortened.chars().nth(1),
+        _ => None,
+    };
     command = normalize_command_word(&shortened);
     if command == "fina" {
         command = "finally".to_string();
@@ -660,6 +668,9 @@ pub fn parse_line(line: &str, total_lines: usize) -> VimResult<ParsedEx> {
     let mut args_final = args;
     if let Some(flag) = flag_char {
         args_final = format!("{flag}{args_final}");
+    }
+    if let Some(flag) = one_letter_sub_flag {
+        args_final.push(flag);
     }
 
     Ok(ParsedEx {

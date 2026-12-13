@@ -62,7 +62,12 @@ impl NormalEngine {
     }
 
     fn take_count(&mut self) -> u64 {
-        self.count.take().unwrap_or(1)
+        // Vim stores a count in a C `int`. Here the digits saturate to
+        // `u64::MAX`, and every count-driven loop then runs that many times:
+        // `99999999999999999999j` did not return (real Vim clamps and finishes
+        // in milliseconds). No real command needs more than this bound.
+        const MAX_COUNT: u64 = 1_000_000;
+        self.count.take().unwrap_or(1).clamp(1, MAX_COUNT)
     }
 
     fn take_register(&mut self) -> Option<char> {

@@ -358,7 +358,7 @@ fn doautocmd_executes_matching_command() {
     let mut s = Session::new();
     s.ex("autocmd BufRead *.rs setlocal expandtab").unwrap();
     s.ex("doautocmd BufRead main.rs").unwrap();
-    assert!(s.editor.options.bool_or("expandtab", false));
+    assert!(s.editor.opt_bool("expandtab", false));
 }
 
 #[test]
@@ -436,7 +436,7 @@ fn source_runs_script_and_finish_stops_it() {
     .unwrap();
     let mut s = Session::new();
     s.source(&path).unwrap();
-    assert!(s.editor.options.bool_or("expandtab", false));
+    assert!(s.editor.opt_bool("expandtab", false));
     // Commands after :finish are not executed.
     assert!(!s.editor.options.bool_or("number", false));
     let _ = std::fs::remove_file(&path);

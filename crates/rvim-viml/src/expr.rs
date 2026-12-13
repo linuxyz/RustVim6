@@ -42,7 +42,18 @@ pub struct Parser {
     /// Character offsets of every token in the source (parallel to `tokens`).
     spans: Vec<(usize, usize)>,
     pos: usize,
+    /// Current expression nesting depth, bounded by [`MAX_EXPR_DEPTH`].
+    depth: u32,
 }
+
+/// Maximum expression nesting accepted by the parser.
+///
+/// The parser recurses for parentheses, list/dict literals and call arguments,
+/// so `eval(repeat('(', 20000))` used to exhaust the native stack and abort the
+/// process. Real expressions nest far below this limit; deeper input is an
+/// `E15` error instead. The bound also has to hold on a default 2 MiB test
+/// thread, where a debug-build frame is much larger than a release one.
+const MAX_EXPR_DEPTH: u32 = 100;
 
 impl Parser {
     pub fn new(src: &str) -> VimResult<Self> {
@@ -55,6 +66,7 @@ impl Parser {
             tokens,
             spans,
             pos: 0,
+            depth: 0,
         })
     }
 
@@ -120,49 +132,8 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self, min_prec: u8) -> VimResult<Expr> {
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_postfix(min_prec)?;
         loop {
-            // Postfix forms bind tightest.
-            match self.peek() {
-                Token::LParen => {
-                    lhs = self.parse_call(lhs)?;
-                    continue;
-                }
-                Token::LBracket => {
-                    lhs = self.parse_index(lhs)?;
-                    continue;
-                }
-                Token::Op(op) if op == "." => {
-                    // Could be dict member access or string concat; member
-                    // access requires an identifier right after the dot.
-                    if let Token::Ident(name) = self.peek_at(1).clone() {
-                        if min_prec <= 50 {
-                            self.bump();
-                            self.bump();
-                            lhs = Expr::Attr(Box::new(lhs), name);
-                            continue;
-                        }
-                    }
-                }
-                Token::Arrow => {
-                    self.bump();
-                    let Token::Ident(name) = self.bump() else {
-                        return Err(VimError::new(
-                            "E15",
-                            "Invalid expression after ->".to_string(),
-                        ));
-                    };
-                    let args = if self.peek() == &Token::LParen {
-                        self.parse_arg_list()?
-                    } else {
-                        Vec::new()
-                    };
-                    lhs = Expr::Method(Box::new(lhs), name, args);
-                    continue;
-                }
-                _ => {}
-            }
-
             // Infix operators.
             let (prec, right_assoc, op_text) = match self.peek() {
                 Token::Op(op) => {
@@ -211,19 +182,84 @@ impl Parser {
         Ok(lhs)
     }
 
+    /// Parse one postfix chain (`f(x)`, `a[0]`, `d.key`, `x->f()`) including a
+    /// leading unary operator.
+    ///
+    /// This is the recursion point of the parser, so it enforces
+    /// [`MAX_EXPR_DEPTH`]: parentheses, literals, argument lists and prefix
+    /// operators all re-enter here.
+    fn parse_postfix(&mut self, min_prec: u8) -> VimResult<Expr> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(VimError::new(
+                "E15",
+                "Invalid expression: too deeply nested".to_string(),
+            ));
+        }
+        self.depth += 1;
+        let result = self.parse_postfix_inner(min_prec);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_postfix_inner(&mut self, min_prec: u8) -> VimResult<Expr> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            match self.peek() {
+                Token::LParen => {
+                    lhs = self.parse_call(lhs)?;
+                }
+                Token::LBracket => {
+                    lhs = self.parse_index(lhs)?;
+                }
+                Token::Op(op) if op == "." => {
+                    // Could be dict member access or string concat; member
+                    // access requires an identifier right after the dot.
+                    if let Token::Ident(name) = self.peek_at(1).clone() {
+                        if min_prec <= 50 {
+                            self.bump();
+                            self.bump();
+                            lhs = Expr::Attr(Box::new(lhs), name);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                Token::Arrow => {
+                    self.bump();
+                    let Token::Ident(name) = self.bump() else {
+                        return Err(VimError::new(
+                            "E15",
+                            "Invalid expression after ->".to_string(),
+                        ));
+                    };
+                    let args = if self.peek() == &Token::LParen {
+                        self.parse_arg_list()?
+                    } else {
+                        Vec::new()
+                    };
+                    lhs = Expr::Method(Box::new(lhs), name, args);
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    /// Prefix operators bind looser than postfix forms in Vim (`!d.ok` is
+    /// `!(d.ok)`), but tighter than every binary operator.
     fn parse_unary(&mut self) -> VimResult<Expr> {
         match self.peek().clone() {
             Token::Op(op) if op == "!" => {
                 self.bump();
-                Ok(Expr::Unary("!", Box::new(self.parse_expr(70)?)))
+                Ok(Expr::Unary("!", Box::new(self.parse_postfix(50)?)))
             }
             Token::Op(op) if op == "-" => {
                 self.bump();
-                Ok(Expr::Unary("-", Box::new(self.parse_expr(70)?)))
+                Ok(Expr::Unary("-", Box::new(self.parse_postfix(50)?)))
             }
             Token::Op(op) if op == "+" => {
                 self.bump();
-                Ok(Expr::Unary("+", Box::new(self.parse_expr(70)?)))
+                Ok(Expr::Unary("+", Box::new(self.parse_postfix(50)?)))
             }
             _ => self.parse_primary(),
         }
@@ -614,6 +650,48 @@ mod tests {
             parse("x->trim()"),
             Expr::Method(Box::new(Expr::Var("x".into())), "trim".into(), Vec::new())
         );
+    }
+
+    #[test]
+    fn unary_operators_bind_looser_than_member_access() {
+        // Vim's expr7 applies postfix member access to the operand, so
+        // `!d.ok` is `!(d.ok)` and `-d.n` is `-(d.n)`.
+        assert_eq!(
+            parse("!d.ok"),
+            Expr::Unary(
+                "!",
+                Box::new(Expr::Attr(Box::new(Expr::Var("d".into())), "ok".into()))
+            )
+        );
+        assert_eq!(
+            parse("-d.n"),
+            Expr::Unary(
+                "-",
+                Box::new(Expr::Attr(Box::new(Expr::Var("d".into())), "n".into()))
+            )
+        );
+        // ... but still tighter than binary operators.
+        assert_eq!(
+            parse("!a + b"),
+            Expr::Binary(
+                "+".into(),
+                Box::new(Expr::Unary("!", Box::new(Expr::Var("a".into())))),
+                Box::new(Expr::Var("b".into()))
+            )
+        );
+    }
+
+    #[test]
+    fn deeply_nested_expressions_error_instead_of_overflowing_the_stack() {
+        let src = format!("{}1{}", "(".repeat(20_000), ")".repeat(20_000));
+        let err = Parser::new(&src)
+            .and_then(|mut p| p.parse_all())
+            .unwrap_err();
+        assert_eq!(err.code, "E15");
+        assert!(err.message.contains("deeply nested"), "{}", err.message);
+        // A realistic nesting depth still parses.
+        let src = format!("{}1{}", "(".repeat(20), ")".repeat(20));
+        assert!(Parser::new(&src).and_then(|mut p| p.parse_all()).is_ok());
     }
 
     #[test]

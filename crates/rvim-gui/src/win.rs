@@ -312,8 +312,8 @@ impl Gui {
 
     fn update_metrics_at(&mut self, dpi: u32) {
         let scale = dpi.max(96) as f32 / 96.0;
-        let font_spec = self.tui.session.editor.options.str_or("guifont", "");
-        let wide_spec = self.tui.session.editor.options.str_or("guifontwide", "");
+        let font_spec = self.tui.session.editor.opt_str("guifont", "");
+        let wide_spec = self.tui.session.editor.opt_str("guifontwide", "");
         if (scale - self.scale).abs() > 0.01
             || font_spec != self.font_spec
             || wide_spec != self.wide_spec
@@ -562,7 +562,7 @@ impl Gui {
     fn update_scrollbars(&mut self) {
         self.scrollbars.clear();
         let editor = &self.tui.session.editor;
-        if scrollbar::right_scrollbar_enabled(&editor.options.str_or("guioptions", "")) {
+        if scrollbar::right_scrollbar_enabled(&editor.opt_str("guioptions", "")) {
             let tabline = self.tabline_rows();
             for id in editor.windows.ids() {
                 let Some(win) = editor.windows.get(id) else {

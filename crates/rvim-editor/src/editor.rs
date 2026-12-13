@@ -127,6 +127,8 @@ struct SnapshotHistory {
 pub struct Editor {
     /// True while a native GUI owns this session.
     pub gui_running: bool,
+    /// `-Z`: restricted mode. Shell/terminal commands are refused with E145.
+    pub restricted: bool,
     buffers: Vec<Buffer>,
     /// Windows, tabpages and the split layout (see [`crate::window`]).
     pub windows: Windows,
@@ -136,6 +138,9 @@ pub struct Editor {
     undo: std::collections::HashMap<i32, UndoHistory>,
     pub mode: Mode,
     pub options: Options,
+    /// Buffer-local option overrides (`option.c` P_BUF), keyed by buffer number.
+    /// Absent means "use the global value"; `:setlocal` writes only here.
+    pub buffer_opts: std::collections::HashMap<i32, std::collections::HashMap<String, OptValue>>,
     pub registers: RegisterStore,
     pub marks: MarkStore,
     pub messages: MessageLog,
@@ -218,6 +223,7 @@ impl Editor {
         undo.insert(1, UndoHistory::new());
         Self {
             gui_running: false,
+            restricted: false,
             buffers,
             windows: Windows::new(),
             fold_store: FoldStore::new(),
@@ -225,6 +231,7 @@ impl Editor {
             undo,
             mode: Mode::Normal,
             options: Options::new(),
+            buffer_opts: std::collections::HashMap::new(),
             registers: RegisterStore::new(),
             marks: MarkStore::new(),
             messages: MessageLog::new(),
@@ -318,7 +325,7 @@ impl Editor {
         // A fresh buffer starts with the global 'fileformat' value
         // (optiondefs.h DFLT_FF), which the buffer model uses when writing.
         let default_ff = FileFormat::platform_default().vim_name();
-        if let Ok(ff) = FileFormat::parse(&self.options.str_or("fileformat", default_ff)) {
+        if let Ok(ff) = FileFormat::parse(&self.opt_str("fileformat", default_ff)) {
             buf.set_fileformat(ff);
         }
         self.buffers.push(buf);
@@ -331,7 +338,7 @@ impl Editor {
     /// Load a file into buffer `id`, decrypting it with the current 'key'
     /// option and recording the method found in the file header.
     pub fn load_buffer_file(&mut self, id: i32, path: &Path) -> VimResult<Buffer> {
-        let key = self.options.str_or("key", "");
+        let key = self.opt_str("key", "");
         let (buf, method) = Buffer::open_crypt(id, path, &key)?;
         if let Some(method) = method {
             let _ = self.options.set(
@@ -389,7 +396,7 @@ impl Editor {
         let desired = crate::display::display_col(
             self.buffer(bufnr)?.line_str(clamped.line)?,
             clamped.col,
-            self.options.num_or("tabstop", 8).max(1) as usize,
+            self.opt_num("tabstop", 8).max(1) as usize,
         );
         let win = self.windows.current_mut();
         win.bufnr = bufnr;
@@ -474,7 +481,7 @@ impl Editor {
     pub fn close_current_window(&mut self, force: bool) -> VimResult<()> {
         let id = self.windows.current_id();
         let modified = self.current_buffer().is_changed();
-        let hidden = self.options.bool_or("hidden", false);
+        let hidden = self.opt_bool("hidden", false);
         let shown_elsewhere = self.windows.all_ids().into_iter().any(|other| {
             other != id
                 && self
@@ -720,7 +727,7 @@ impl Editor {
     /// `:tabclose` the current tabpage.
     pub fn close_current_tabpage(&mut self, force: bool) -> VimResult<()> {
         let modified = self.current_buffer().is_changed();
-        let hidden = self.options.bool_or("hidden", false);
+        let hidden = self.opt_bool("hidden", false);
         if modified && !force && !hidden {
             return Err(VimError::no_write_since_change());
         }
@@ -904,6 +911,14 @@ impl Editor {
                 return Ok(value.clone());
             }
         }
+        // Buffer-local values belong to the buffer the window shows, not to the
+        // current one: two splits on different files can differ in 'filetype'.
+        if let Some(value) = window
+            .and_then(|win| self.buffer_opts.get(&win.bufnr))
+            .and_then(|map| map.get(&canon))
+        {
+            return Ok(value.clone());
+        }
         if help {
             match canon.as_str() {
                 "readonly" => return Ok(OptValue::Bool(true)),
@@ -912,6 +927,53 @@ impl Editor {
             }
         }
         Ok(self.options.get(&canon)?.clone())
+    }
+
+    /// Read an option for a specific buffer: the buffer's own override first,
+    /// then the global value (option.c `P_BUF` scope).
+    pub fn bopt_for(&self, bufnr: i32, name: &str) -> VimResult<OptValue> {
+        let canon = Options::canonical(name)?;
+        if let Ok(buf) = self.buffer(bufnr) {
+            if buf.is_help() {
+                match canon.as_str() {
+                    "buftype" | "filetype" => return Ok(OptValue::Str("help".to_string())),
+                    "readonly" => return Ok(OptValue::Bool(true)),
+                    "modifiable" => return Ok(OptValue::Bool(false)),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(value) = self.buffer_opts.get(&bufnr).and_then(|map| map.get(&canon)) {
+            return Ok(value.clone());
+        }
+        Ok(self.options.get(&canon)?.clone())
+    }
+
+    /// Effective value of an option for the current window and buffer:
+    /// window-local, then buffer-local, then global.
+    pub fn opt(&self, name: &str) -> VimResult<OptValue> {
+        self.wopt_for(self.windows.current_id(), name)
+    }
+
+    pub fn opt_bool(&self, name: &str, default: bool) -> bool {
+        self.opt(name)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(default)
+    }
+
+    pub fn opt_num(&self, name: &str, default: i64) -> i64 {
+        self.opt(name)
+            .ok()
+            .and_then(|v| v.as_num())
+            .unwrap_or(default)
+    }
+
+    pub fn opt_str(&self, name: &str, default: &str) -> String {
+        self.opt(name)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| default.to_string())
     }
 
     pub fn wopt_for_bool(&self, id: WindowId, name: &str, default: bool) -> bool {
@@ -958,6 +1020,8 @@ impl Editor {
         let canon = Options::canonical(name)?;
         let checked = Options::validate_value(&canon, value)?;
         let window_local = crate::options::is_window_local(&canon);
+        let buffer_local = crate::options::is_buffer_local(&canon);
+        let bufnr = self.current_bufnr();
         match scope {
             // `:set`: the global value is the default for new windows and the
             // current window gets the value too (option.c do_set).
@@ -965,27 +1029,43 @@ impl Editor {
                 self.options.set(&canon, checked.clone())?;
                 if window_local {
                     self.windows.current_mut().set_local(&canon, checked);
+                } else if buffer_local {
+                    self.buffer_opts
+                        .entry(bufnr)
+                        .or_default()
+                        .insert(canon, checked);
                 }
             }
             // `:setlocal` must not touch the global value.
             SetScope::Local => {
                 if window_local {
                     self.windows.current_mut().set_local(&canon, checked);
+                } else if buffer_local {
+                    self.buffer_opts
+                        .entry(bufnr)
+                        .or_default()
+                        .insert(canon, checked);
                 } else {
                     self.options.set(&canon, checked)?;
                 }
             }
             SetScope::Global => {
+                // A buffer/window without an override follows the global value,
+                // so only the global table changes here.
                 self.options.set(&canon, checked)?;
             }
         }
         Ok(())
     }
 
-    /// `:setlocal {opt}&`: drop the window-local override.
+    /// `:setlocal {opt}&`: drop the window-local or buffer-local override.
     pub fn reset_local_option(&mut self, name: &str) -> VimResult<()> {
         let canon = Options::canonical(name)?;
         self.windows.current_mut().local.remove(&canon);
+        let bufnr = self.current_bufnr();
+        if let Some(map) = self.buffer_opts.get_mut(&bufnr) {
+            map.remove(&canon);
+        }
         Ok(())
     }
 
@@ -1016,7 +1096,7 @@ impl Editor {
         let desired = crate::display::display_col(
             self.current_buffer().line_str(clamped.line).unwrap_or(""),
             clamped.col,
-            self.options.num_or("tabstop", 8).max(1) as usize,
+            self.opt_num("tabstop", 8).max(1) as usize,
         );
         let win = self.windows.current_mut();
         win.cursor = clamped;
@@ -1370,7 +1450,7 @@ impl Editor {
             None => true,
             Some(p) => self.buffer(bufnr)?.name.as_deref() == Some(p),
         };
-        let source = self.options.str_or("key", "");
+        let source = self.opt_str("key", "");
         if source.is_empty() {
             match path {
                 Some(p) => self.buffer_mut(bufnr)?.save(p, bang)?,
@@ -1378,7 +1458,7 @@ impl Editor {
             }
         } else {
             let method = rvim_buffer::crypt::CryptMethod::from_name(
-                &self.options.str_or("cryptmethod", "blowfish2"),
+                &self.opt_str("cryptmethod", "blowfish2"),
             )?;
             let target = match path {
                 Some(p) => Some(p.to_path_buf()),
@@ -1450,7 +1530,7 @@ impl Editor {
         if name.is_empty() {
             return None;
         }
-        let rtp = self.options.str_or("runtimepath", "");
+        let rtp = self.opt_str("runtimepath", "");
         for dir in rtp.split(',').filter(|d| !d.is_empty()) {
             let path = Path::new(dir).join("syntax").join(format!("{name}.vim"));
             if path.is_file() {
@@ -1478,24 +1558,40 @@ impl Editor {
 
     /// Pick the syntax from 'filetype' (or the file name) when it changed.
     pub fn ensure_syntax(&mut self) {
+        let bufnr = self.current_bufnr();
+        self.ensure_syntax_for(bufnr);
+    }
+
+    /// As [`Self::ensure_syntax`], for a specific buffer.
+    ///
+    /// The filetype is buffer-local, so highlighting a window that shows a
+    /// different buffer must not use the current buffer's 'filetype'.
+    pub fn ensure_syntax_for(&mut self, bufnr: i32) {
         if !self.syntax.enabled {
             return;
         }
-        let explicit = self.options.str_or("syntax", "");
-        let filetype = self.options.str_or("filetype", "");
+        let explicit = self
+            .bopt_for(bufnr, "syntax")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let filetype = self
+            .bopt_for(bufnr, "filetype")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
         let name = if !explicit.is_empty() {
             Some(explicit)
         } else if filetype.is_empty() {
-            let display = self.current_buffer().display_name();
+            let display = self
+                .buffer(bufnr)
+                .map(|b| b.display_name())
+                .unwrap_or_default();
             crate::syntax::lang::from_filename(&display).map(str::to_string)
         } else {
             Some(filetype)
         };
-        let key = format!(
-            "{}:{}",
-            self.current_bufnr(),
-            name.clone().unwrap_or_default()
-        );
+        let key = format!("{}:{}", bufnr, name.clone().unwrap_or_default());
         if self.syntax.resolved == key && self.syntax.engine().is_some() {
             return;
         }
@@ -1518,7 +1614,7 @@ impl Editor {
         if !self.syntax.enabled {
             return Vec::new();
         }
-        self.ensure_syntax();
+        self.ensure_syntax_for(bufnr);
         if self.syntax.engine().is_none() {
             return Vec::new();
         }
@@ -1550,7 +1646,7 @@ impl Editor {
             .collect();
         // Spell checking is drawn on top of the syntax colours (spell.c puts
         // the SpellBad/SpellCap group on the word).
-        if self.options.bool_or("spell", false) && !line_text.is_empty() {
+        if self.opt_bool("spell", false) && !line_text.is_empty() {
             out.extend(crate::spell::bad_word_spans(self, &line_text));
         }
         out
@@ -1635,7 +1731,7 @@ impl Editor {
     pub fn syntax_highlight(&self, group: &str) -> Option<rvim_syntax::highlight::HlAttr> {
         self.syntax.highlights.resolve_for(
             group,
-            self.gui_running || self.options.bool_or("termguicolors", false),
+            self.gui_running || self.opt_bool("termguicolors", false),
         )
     }
 
@@ -1802,9 +1898,28 @@ impl Editor {
         Ok(())
     }
 
-    /// Drop a buffer from the pool; callers must switch away first.
+    /// Drop a buffer from the pool.
+    ///
+    /// Every window that still showed it is pointed at another buffer first:
+    /// `current_buffer()` assumes each window's `bufnr` exists, so leaving a
+    /// dangling reference panicked (`current buffer exists`) on the next cursor
+    /// motion, e.g. after `:bdelete` on a buffer shown in a split.
     pub fn drop_buffer(&mut self, bufnr: i32) {
+        if let Some(replacement) = self.buffers.iter().map(|b| b.id).find(|id| *id != bufnr) {
+            for id in self.windows.all_ids() {
+                if let Some(win) = self.windows.get_mut(id) {
+                    if win.bufnr == bufnr {
+                        win.bufnr = replacement;
+                        win.cursor = Pos::new(0, 0);
+                        win.top_line = 0;
+                        win.left = 0;
+                        win.curswant = 0;
+                    }
+                }
+            }
+        }
         self.buffers.retain(|b| b.id != bufnr);
+        self.buffer_opts.remove(&bufnr);
         self.undo.remove(&bufnr);
         self.snapshots.remove(&bufnr);
         self.marks.clear_buffer(bufnr);
@@ -2036,7 +2151,7 @@ mod tests {
         ed.save_current(None, true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "changed\n");
         // ":w!" to the buffer's own file resets 'readonly' (bufwrite.c:1624).
-        assert!(!ed.options.bool_or("readonly", true));
+        assert!(!ed.opt_bool("readonly", true));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -2063,7 +2178,7 @@ mod tests {
         let mut ed = Editor::new();
         ed.open_file(&path).unwrap();
         assert_eq!(ed.current_buffer().fileformat(), FileFormat::Dos);
-        assert_eq!(ed.options.str_or("fileformat", ""), "dos");
+        assert_eq!(ed.opt_str("fileformat", ""), "dos");
         // A freshly created buffer uses the platform default (DFLT_FF).
         let id = ed.new_buffer();
         assert_eq!(

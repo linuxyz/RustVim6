@@ -414,21 +414,50 @@ fn write_all_atomic(
         ));
     }
     let tmp = temp_sibling(&dest);
+    // A new file keeps the umask-derived mode (0o666 -> e.g. 0o644); replacing
+    // an existing file copies that file's mode instead, so the temp starts
+    // private.
+    let dest_exists = dest.is_file();
     let result = (|| -> VimResult<()> {
-        let file = create_temp(&tmp).map_err(|err| write_error(&tmp, &err))?;
+        let file = create_temp(&tmp, dest_exists).map_err(|err| write_error(&tmp, &err))?;
         let mut out = std::io::BufWriter::new(file);
         write_body(&mut out).map_err(|err| write_error(&tmp, &err))?;
         out.flush().map_err(|err| write_error(&tmp, &err))?;
+        // Durability: only publish data that reached the disk. Without this a
+        // crash after the rename could leave an empty file with the previous
+        // content already replaced.
+        out.get_ref()
+            .sync_all()
+            .map_err(|err| write_error(&tmp, &err))?;
         // Close the temp before the replace. Windows `ReplaceFileW` requires it.
         drop(out);
         apply_dest_metadata(&tmp, &dest).map_err(|err| write_error(&tmp, &err))?;
-        replace_file(&tmp, &dest).map_err(|err| write_error(&dest, &err))
+        replace_file(&tmp, &dest).map_err(|err| write_error(&dest, &err))?;
+        sync_parent_dir(&dest);
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
 }
+
+/// Flush the directory entry after a rename on Unix.
+///
+/// The rename itself is atomic, but the name change is only durable once the
+/// containing directory is synced. Failures are ignored: not every platform or
+/// filesystem allows opening a directory for sync.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
 
 /// The file a write should change. A symlink is followed so the link stays
 /// and the target's bytes are replaced. A missing path is used as given.
@@ -441,17 +470,20 @@ fn follow_symlink(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-fn create_temp(tmp: &Path) -> std::io::Result<File> {
+fn create_temp(tmp: &Path, dest_exists: bool) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Private until `apply_dest_metadata` chmods to the destination mode.
-        // `open` would also apply the umask, which can drop bits the
-        // destination still has.
-        opts.mode(0o600);
+        // Replacing an existing file: keep the temp private until
+        // `apply_dest_metadata` chmods it to the destination mode. A brand new
+        // file asks for 0o666 so the process umask decides (0644 by default,
+        // like `open()` in Vim) instead of the old private 0600.
+        opts.mode(if dest_exists { 0o600 } else { 0o666 });
     }
+    #[cfg(not(unix))]
+    let _ = dest_exists;
     opts.open(tmp)
 }
 

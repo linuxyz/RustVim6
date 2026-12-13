@@ -129,7 +129,9 @@ fn parse_addr(text: &str) -> VimResult<Addr> {
         Some(c) if c.is_ascii_digit() => {
             let mut n = 0usize;
             while let Some((_, d)) = chars.peek().filter(|(_, c)| c.is_ascii_digit()) {
-                n = n * 10 + d.to_digit(10).unwrap() as usize;
+                n = n
+                    .saturating_mul(10)
+                    .saturating_add(d.to_digit(10).unwrap() as usize);
                 chars.next();
             }
             Base::Line(n)
@@ -234,7 +236,7 @@ fn search(
             "No previous regular expression".to_string(),
         ));
     }
-    let ignorecase = ed.options.bool_or("ignorecase", false);
+    let ignorecase = ed.opt_bool("ignorecase", false);
     let total = ed.line_count();
     let matches = |line: usize| -> bool {
         let text = ed.current_buffer().line_str(line).unwrap_or("");
@@ -330,7 +332,7 @@ fn resolve_one(
             pattern,
             *forward,
             search_from,
-            ed.options.bool_or("wrapscan", true),
+            ed.opt_bool("wrapscan", true),
         )?,
     };
     let max = ed.line_count().saturating_sub(1);
@@ -344,13 +346,7 @@ fn resolve_one(
     // A search following the base address starts after the resolved line
     // (ex_docmd.c:4597; "/pat" after an address never matches that line).
     for (pat, forward) in &addr.searches {
-        line = search(
-            ed,
-            pat,
-            *forward,
-            line,
-            ed.options.bool_or("wrapscan", true),
-        )?;
+        line = search(ed, pat, *forward, line, ed.opt_bool("wrapscan", true))?;
     }
     Ok(line)
 }

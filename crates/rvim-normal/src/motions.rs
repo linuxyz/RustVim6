@@ -31,7 +31,7 @@ pub fn move_cursor(ed: &Editor, key: char, count: u64) -> VimResult<Pos> {
         next.col = rvim_editor::display::byte_col(
             buf.line_str(next.line)?,
             ed.windows.current().curswant,
-            ed.options.num_or("tabstop", 8).max(1) as usize,
+            ed.opt_num("tabstop", 8).max(1) as usize,
         );
     }
     let mut clamped = buf.clamp_pos(next);

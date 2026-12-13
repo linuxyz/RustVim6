@@ -932,8 +932,8 @@ fn apply_popup_general_options(
 /// Compute the popup geometry on the nominal 80x24 screen
 /// (`popup_adjust_position()`, simplified where it depends on real rendering).
 fn layout_popup(popup: &mut Popup, ed: &Editor, others: &[Popup]) {
-    let screen_w = ed.options.num_or("columns", 80).max(1);
-    let screen_h = ed.options.num_or("lines", 24).max(1);
+    let screen_w = ed.opt_num("columns", 80).max(1);
+    let screen_h = ed.opt_num("lines", 24).max(1);
     let left_extra = popup.left_extra();
     let right_extra = popup.right_extra();
     let top_extra = popup.top_extra();
@@ -3329,7 +3329,7 @@ fn balloon_split_call(args: &[Value], ed: &Editor) -> VimResult<Value> {
         Ok(msg) => msg,
         Err(_) => return Ok(Value::list(Vec::new())),
     };
-    let width = (ed.options.num_or("columns", 80) / 2).max(1) as usize;
+    let width = (ed.opt_num("columns", 80) / 2).max(1) as usize;
     Ok(Value::list(
         split_balloon_text(&msg, width)
             .into_iter()

@@ -815,7 +815,7 @@ fn entropy_seed() -> u32 {
 // ---------------------------------------------------------------------------
 
 /// Rough Unicode combining table (the exact table lives in Vim's mbyte.c).
-fn is_composing(c: char) -> bool {
+pub(crate) fn is_composing(c: char) -> bool {
     let u = c as u32;
     matches!(
         u,
@@ -843,7 +843,7 @@ fn is_composing(c: char) -> bool {
 
 /// Display cells of one character (0 for composing characters, 2 for the
 /// common double-width ranges).
-fn char_cells(c: char) -> i64 {
+pub(crate) fn char_cells(c: char) -> i64 {
     if is_composing(c) {
         return 0;
     }

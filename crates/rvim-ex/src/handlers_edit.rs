@@ -157,13 +157,21 @@ pub fn cmd_global(
             "No previous regular expression".to_string(),
         ));
     }
+    // The engine has no look-behind; fail loudly instead of silently dropping
+    // the assertion and acting on a different pattern.
+    if rvim_viml::regex_mvp::has_unsupported_lookbehind(&pattern) {
+        return Err(VimError::new(
+            "E870",
+            format!("Cannot use look-behind: {pattern}"),
+        ));
+    }
     // :global saves the pattern as BOTH the last search and last substitute
     // pattern (search_regcomp with RE_BOTH, search.c:174-183).
     ed.search_pattern = pattern.clone();
     if let Some(last) = ed.last_sub.as_mut() {
         last.pattern = pattern.clone();
     }
-    let ignorecase = ed.options.bool_or("ignorecase", false);
+    let ignorecase = ed.opt_bool("ignorecase", false);
     let (start, end) = crate::exec::resolve_range_public(ed, &p.range, true)?;
     let mut positions: Vec<usize> = Vec::new();
     for line in start..end {
@@ -419,7 +427,7 @@ pub fn cmd_sort(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
     if start >= end {
         return Ok(ExOutcome::Continue);
     }
-    let ignorecase = ignore_case || ed.options.bool_or("ignorecase", false);
+    let ignorecase = ignore_case || ed.opt_bool("ignorecase", false);
     let key = |line: &str| -> String {
         if format != SortFormat::None {
             return String::new();
@@ -596,11 +604,11 @@ fn display_width(text: &str, tabstop: usize) -> usize {
 pub fn cmd_align(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
     let (start, end) = resolve_range_public(ed, &p.range, false)?;
     let mut width = align_width(&p.args);
-    let expandtab = ed.options.bool_or("expandtab", false);
-    let tabstop = ed.options.num_or("tabstop", 8).max(1) as usize;
+    let expandtab = ed.opt_bool("expandtab", false);
+    let tabstop = ed.opt_num("tabstop", 8).max(1) as usize;
     if p.command != "left" && width <= 0 {
         // ex_cmds.c:165-176: fall back to 'textwidth', then 80.
-        width = ed.options.num_or("textwidth", 0) as isize;
+        width = ed.opt_num("textwidth", 0) as isize;
         if width <= 0 {
             width = 80;
         }
@@ -648,7 +656,7 @@ pub fn cmd_align(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
 
 pub fn cmd_shift(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
     let (s, e) = resolve_range_public(ed, &p.range, false)?;
-    let sw = ed.options.num_or("shiftwidth", 8).max(1) as usize;
+    let sw = ed.opt_num("shiftwidth", 8).max(1) as usize;
     let cmd_char = if p.command == ">" { '>' } else { '<' };
     // ex_docmd.c: each extra '>' / '<' after the command adds one to the shift
     // amount; the following digits are a COUNT OF LINES, not columns.
@@ -666,8 +674,8 @@ pub fn cmd_shift(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
         None => (s, e),
     };
     let indent = sw * amount;
-    let expandtab = ed.options.bool_or("expandtab", false);
-    let ts = ed.options.num_or("tabstop", 8).max(1) as usize;
+    let expandtab = ed.opt_bool("expandtab", false);
+    let ts = ed.opt_num("tabstop", 8).max(1) as usize;
     let right = p.command == ">";
     // One shift command is one undo step even across many lines.
     ed.begin_undo_block();
@@ -766,8 +774,8 @@ fn shift_left(text: &str, amount: usize, tabstop: usize) -> String {
 
 pub fn cmd_retab(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
     let (start, end) = resolve_range_public(ed, &p.range, true)?;
-    let expandtab = ed.options.bool_or("expandtab", false);
-    let old_ts = ed.options.num_or("tabstop", 8).max(1) as usize;
+    let expandtab = ed.opt_bool("expandtab", false);
+    let old_ts = ed.opt_num("tabstop", 8).max(1) as usize;
     // ex_retab(): a leading number is the new 'tabstop'; 0 (or no number) means
     // "keep the current 'tabstop'" (indent.c:1681-1694).
     let mut new_ts = old_ts;
@@ -1044,6 +1052,42 @@ pub fn cmd_buffer_edge(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
     }
 }
 
+/// Resolve a buffer argument the way Vim does for `:buffer`, `:bdelete`,
+/// `:bunload` and `:bwipeout`: empty or `%` is the current buffer, digits are a
+/// buffer number, and anything else matches a buffer name exactly or as a
+/// unique trailing path component.
+pub fn resolve_buffer_spec(ed: &Editor, spec: &str) -> VimResult<i32> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec == "%" {
+        return Ok(ed.current_bufnr());
+    }
+    if let Ok(n) = spec.parse::<i32>() {
+        if ed.all_buffers().iter().any(|b| b.id == n) {
+            return Ok(n);
+        }
+        return Err(VimError::new("E86", format!("Buffer not found: {spec}")));
+    }
+    let matches: Vec<i32> = ed
+        .all_buffers()
+        .iter()
+        .filter(|b| {
+            b.display_name() == spec
+                || b.name
+                    .as_ref()
+                    .is_some_and(|n| n.as_os_str().to_string_lossy().ends_with(spec))
+        })
+        .map(|b| b.id)
+        .collect();
+    match matches.as_slice() {
+        [id] => Ok(*id),
+        [] => Err(VimError::new("E86", format!("Buffer not found: {spec}"))),
+        _ => Err(VimError::new(
+            "E93",
+            format!("More than one match for \"{spec}\""),
+        )),
+    }
+}
+
 /// `:bunload` / `:bwipeout` — remove a buffer from the pool.
 pub fn cmd_bunload(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
     if ed.buffer_count() <= 1 {
@@ -1052,11 +1096,7 @@ pub fn cmd_bunload(ed: &mut Editor, p: &ParsedEx) -> VimResult<ExOutcome> {
             "Cannot unload last buffer".to_string(),
         ));
     }
-    let id = p
-        .args
-        .trim()
-        .parse::<i32>()
-        .unwrap_or_else(|_| ed.current_bufnr());
+    let id = resolve_buffer_spec(ed, &p.args)?;
     if !ed.all_buffers().iter().any(|b| b.id == id) {
         return Err(VimError::new("E86", format!("Buffer not found: {id}")));
     }
@@ -1276,7 +1316,7 @@ mod tests {
         let mut ed = editor(&["\tDelta"]);
         run_line(&mut ed, "set tabstop=4").unwrap();
         run_line(&mut ed, "retab 0").unwrap();
-        assert_eq!(ed.options.num_or("tabstop", 0), 4);
+        assert_eq!(ed.opt_num("tabstop", 0), 4);
         assert_eq!(text(&ed), "\tDelta");
     }
 }

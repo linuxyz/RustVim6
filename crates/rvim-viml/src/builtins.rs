@@ -392,8 +392,26 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
 
         // -------------------------------------------------------- strings
         "strlen" => Ok(Value::Number(sarg(args, 0).len() as i64)),
-        "strchars" => Ok(Value::Number(sarg(args, 0).chars().count() as i64)),
-        "strwidth" => Ok(Value::Number(sarg(args, 0).chars().count() as i64)),
+        "strchars" => {
+            // strchars({s} [, {skipcc}]): with skipcc set, composing characters
+            // are not counted (mbyte.c:6039, strchars() in strings.c).
+            let skipcc = args.len() > 1 && narg(args, 1) != 0;
+            let count = if skipcc {
+                sarg(args, 0)
+                    .chars()
+                    .filter(|c| !crate::builtins_s1::is_composing(*c))
+                    .count()
+            } else {
+                sarg(args, 0).chars().count()
+            };
+            Ok(Value::Number(count as i64))
+        }
+        "strwidth" => Ok(Value::Number(
+            sarg(args, 0)
+                .chars()
+                .map(crate::builtins_s1::char_cells)
+                .sum(),
+        )),
         "stridx" => {
             let hay = sarg(args, 0);
             let needle = sarg(args, 1);
@@ -1373,6 +1391,14 @@ fn count_in_string(hay: &str, needle: &str, ignore_case: bool) -> i64 {
     h.matches(&n).count() as i64
 }
 
+/// Upper bound for a `printf()` field width or precision.
+///
+/// Vim parses these digits into an `int`, so `printf('%99999999999999999999d', 1)`
+/// happily returns a ~1.6 GB string (and an overflowed width can be negative).
+/// Capping keeps a typo in a script from aborting or exhausting the editor;
+/// the limit is far above any real formatting use.
+const MAX_FIELD_WIDTH: usize = 1_000_000;
+
 /// One parsed C-style conversion specification.
 struct FmtSpec {
     minus: bool,
@@ -1546,7 +1572,11 @@ fn printf(fmt: &str, args: &[Value]) -> VimResult<String> {
             i += 1;
         }
         while i < chars.len() && chars[i].is_ascii_digit() {
-            spec.width = spec.width.saturating_mul(10) + (chars[i] as usize - '0' as usize);
+            spec.width = spec
+                .width
+                .saturating_mul(10)
+                .saturating_add(chars[i] as usize - '0' as usize)
+                .min(MAX_FIELD_WIDTH);
             i += 1;
         }
         if i < chars.len() && chars[i] == '.' {
@@ -1555,7 +1585,8 @@ fn printf(fmt: &str, args: &[Value]) -> VimResult<String> {
             while i < chars.len() && chars[i].is_ascii_digit() {
                 precision = precision
                     .saturating_mul(10)
-                    .saturating_add(chars[i] as usize - '0' as usize);
+                    .saturating_add(chars[i] as usize - '0' as usize)
+                    .min(MAX_FIELD_WIDTH);
                 i += 1;
             }
             spec.precision = Some(precision);
@@ -1748,6 +1779,46 @@ mod tests {
         assert_eq!(
             eval(&expr, &mut env, &mut NoHost).unwrap_err().code,
             "E1510"
+        );
+    }
+
+    #[test]
+    fn strwidth_uses_display_cells_and_strchars_honours_skipcc() {
+        // strwidth() used to return the character count, so a CJK character
+        // reported 1 cell where strdisplaywidth() (correctly) reported 2.
+        let mut env = Env::new();
+        assert_eq!(run("strwidth('你')", &mut env).to_number(), 2);
+        assert_eq!(run("strdisplaywidth('你')", &mut env).to_number(), 2);
+        assert_eq!(run("strwidth('e' . nr2char(769))", &mut env).to_number(), 1);
+        assert_eq!(run("strchars('e' . nr2char(769))", &mut env).to_number(), 2);
+        assert_eq!(
+            run("strchars('e' . nr2char(769), 1)", &mut env).to_number(),
+            1
+        );
+    }
+
+    #[test]
+    fn printf_field_width_and_precision_are_bounded() {
+        // The width digits used to be added with an unchecked '+', so a 20-digit
+        // width panicked ("attempt to add with overflow"); a merely huge width
+        // then drove an unbounded " ".repeat(). Both are clamped now.
+        let mut env = Env::new();
+        let huge = run("printf('%99999999999999999999d', 1)", &mut env)
+            .to_string_value()
+            .len();
+        assert_eq!(huge, MAX_FIELD_WIDTH);
+        let huge = run("printf('%.99999999999999999999d', 1)", &mut env)
+            .to_string_value()
+            .len();
+        assert_eq!(huge, MAX_FIELD_WIDTH); // precision zeros + the digit
+        // Normal formatting is untouched.
+        assert_eq!(
+            run("printf('%5.2f', 3.14159)", &mut env).to_string_value(),
+            " 3.14"
+        );
+        assert_eq!(
+            run("printf('%08.3d', 42)", &mut env).to_string_value(),
+            "     042"
         );
     }
 }

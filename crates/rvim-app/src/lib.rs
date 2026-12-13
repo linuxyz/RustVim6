@@ -225,7 +225,7 @@ mod tests {
 
         let mut ok = Session::new();
         ok.run_script(&["set et tabstop=4".to_string(), "normal_ignored".to_string()]);
-        assert!(ok.editor.options.bool_or("expandtab", false));
+        assert!(ok.editor.opt_bool("expandtab", false));
         let _ = path;
     }
 

@@ -3,12 +3,45 @@
 //! Lists, dicts and blobs use `Rc<RefCell<..>>` so they have reference identity
 //! (Vim's "same list" semantics, needed by `:let l2 = l1`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
 
 use rvim_core::{VimError, VimResult};
+
+/// Maximum container nesting rendered by [`Value::to_string_value`].
+///
+/// Vim's `string()` marks a value it already visited, so a self-referential
+/// list prints `[...]`. Without a limit `let l = [] | call add(l, l) | echo l`
+/// recurses until the native stack is exhausted and aborts the process, so the
+/// renderer stops at this depth and prints `[...]` / `{...}`.
+const MAX_REPR_DEPTH: u32 = 100;
+
+thread_local! {
+    /// Current [`Value::to_string_value`] nesting depth on this thread.
+    static REPR_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Restores [`REPR_DEPTH`] on every exit path, including early returns.
+struct ReprDepthGuard;
+
+impl ReprDepthGuard {
+    fn enter() -> Option<Self> {
+        let depth = REPR_DEPTH.with(Cell::get);
+        if depth >= MAX_REPR_DEPTH {
+            return None;
+        }
+        REPR_DEPTH.with(|cell| cell.set(depth + 1));
+        Some(Self)
+    }
+}
+
+impl Drop for ReprDepthGuard {
+    fn drop(&mut self) {
+        REPR_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+    }
+}
 
 /// Insertion-ordered dictionary, matching Vim dict iteration order.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -249,10 +282,16 @@ impl Value {
             Value::Bool(b) => if *b { "v:true" } else { "v:false" }.to_string(),
             Value::Null => "v:null".to_string(),
             Value::List(l) => {
+                let Some(_depth) = ReprDepthGuard::enter() else {
+                    return "[...]".to_string();
+                };
                 let items: Vec<String> = l.borrow().iter().map(Value::to_repr).collect();
                 format!("[{}]", items.join(", "))
             }
             Value::Dict(d) => {
+                let Some(_depth) = ReprDepthGuard::enter() else {
+                    return "{...}".to_string();
+                };
                 let items: Vec<String> = d
                     .borrow()
                     .iter()
@@ -818,5 +857,26 @@ mod tests {
         let l1 = Value::list(vec![Value::Number(1)]);
         let l2 = Value::list(vec![Value::Number(1)]);
         assert!(values_equal(&l1, &l2, 0));
+    }
+
+    #[test]
+    fn rendering_a_self_referential_value_stops_at_the_depth_limit() {
+        // `let l = [] | call add(l, l) | echo l` used to recurse until the
+        // native stack was exhausted (process abort). Vim prints `[...]`.
+        let list = Value::list(Vec::new());
+        if let Value::List(items) = &list {
+            items.borrow_mut().push(list.clone());
+        }
+        let rendered = list.to_string_value();
+        assert!(rendered.contains("[...]"), "{rendered}");
+        assert!(rendered.len() < 1024, "{}", rendered.len());
+
+        let dict = Value::dict(VimDict::new());
+        if let Value::Dict(d) = &dict {
+            d.borrow_mut().insert("self", dict.clone());
+        }
+        let rendered = dict.to_string_value();
+        assert!(rendered.contains("{...}"), "{rendered}");
+        assert!(rendered.len() < 4096, "{}", rendered.len());
     }
 }

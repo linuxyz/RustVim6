@@ -36,6 +36,17 @@ pub enum Vim9Type {
 impl Vim9Type {
     /// Parse a type annotation ('list<dict<any>>', 'func', 'number', ...).
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_depth(text, 0)
+    }
+
+    /// Nesting bound for `list<…>`/`dict<…>`/`tuple<…>` annotations. A crafted
+    /// `list<list<…` used to recurse until the native stack was exhausted.
+    const MAX_DEPTH: u32 = 100;
+
+    fn parse_depth(text: &str, depth: u32) -> Result<Self, String> {
+        if depth > Self::MAX_DEPTH {
+            return Err(format!("invalid type: {text}"));
+        }
         let text = text.trim();
         if text.is_empty() {
             return Err("empty type".to_string());
@@ -62,13 +73,19 @@ impl Vim9Type {
             let inner = rest
                 .strip_suffix('>')
                 .ok_or_else(|| format!("invalid type: {text}"))?;
-            return Ok(Vim9Type::List(Box::new(Self::parse(inner)?)));
+            return Ok(Vim9Type::List(Box::new(Self::parse_depth(
+                inner,
+                depth + 1,
+            )?)));
         }
         if let Some(rest) = lower.strip_prefix("dict<") {
             let inner = rest
                 .strip_suffix('>')
                 .ok_or_else(|| format!("invalid type: {text}"))?;
-            return Ok(Vim9Type::Dict(Box::new(Self::parse(inner)?)));
+            return Ok(Vim9Type::Dict(Box::new(Self::parse_depth(
+                inner,
+                depth + 1,
+            )?)));
         }
         if let Some(rest) = lower.strip_prefix("tuple<") {
             let inner = rest
@@ -76,7 +93,7 @@ impl Vim9Type {
                 .ok_or_else(|| format!("invalid type: {text}"))?;
             let mut items = Vec::new();
             for part in split_top_level(inner) {
-                items.push(Self::parse(&part)?);
+                items.push(Self::parse_depth(&part, depth + 1)?);
             }
             return Ok(Vim9Type::Tuple(items));
         }

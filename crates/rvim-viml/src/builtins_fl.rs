@@ -1622,7 +1622,17 @@ struct JsonParser {
     chars: Vec<char>,
     pos: usize,
     js: bool,
+    /// Current container nesting depth, bounded by [`MAX_JSON_DEPTH`].
+    depth: u32,
 }
+
+/// Maximum nesting accepted by `json_decode()`.
+///
+/// The decoder recurses through arrays/objects, so a hostile channel peer or a
+/// pasted `[[[[…` used to exhaust the native stack and abort the process. The
+/// bound is deliberately well below the per-thread stack size (each level costs
+/// three recursive frames) and far above any real payload.
+const MAX_JSON_DEPTH: u32 = 200;
 
 impl JsonParser {
     fn new(text: &str, js: bool) -> Self {
@@ -1630,6 +1640,7 @@ impl JsonParser {
             chars: text.chars().collect(),
             pos: 0,
             js,
+            depth: 0,
         }
     }
 
@@ -1656,6 +1667,16 @@ impl JsonParser {
     }
 
     fn parse_value(&mut self) -> VimResult<Value> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(err("E474", "Invalid argument: JSON nested too deeply"));
+        }
+        self.depth += 1;
+        let result = self.parse_value_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_value_inner(&mut self) -> VimResult<Value> {
         self.skip_ws();
         let Some(c) = self.peek() else {
             return self.invalid();
@@ -2532,6 +2553,16 @@ mod tests {
                 .code,
             "E938"
         );
+    }
+
+    #[test]
+    fn json_decode_rejects_excessive_nesting_instead_of_overflowing() {
+        // A peer on a channel can send anything; `[[[[…` used to recurse until
+        // the native stack was exhausted and abort the editor.
+        let deep = format!("{}1{}", "[".repeat(50_000), "]".repeat(50_000));
+        assert_eq!(callf("json_decode", &[s(&deep)]).unwrap_err().code, "E474");
+        let ok = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+        assert!(callf("json_decode", &[s(&ok)]).is_ok());
     }
 
     #[test]

@@ -27,6 +27,17 @@ pub struct MarkSnapshot {
     global: Vec<(char, Pos)>,
 }
 
+/// Vim's `:marks` ordering: `a`-`z`, then `A`-`Z`, then `0`-`9`, then the
+/// special per-buffer marks (`'<`, `'>`, `'[`, `']`, `'^`, `'.`, `'"`).
+fn mark_order(name: char) -> u32 {
+    match name {
+        'a'..='z' => name as u32 - 'a' as u32,
+        'A'..='Z' => 26 + (name as u32 - 'A' as u32),
+        '0'..='9' => 52 + (name as u32 - '0' as u32),
+        _ => 100,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct MarkStore {
     local: HashMap<(i32, char), Pos>,
@@ -66,6 +77,29 @@ impl MarkStore {
 
     pub fn clear_buffer(&mut self, bufnr: i32) {
         self.local.retain(|(b, _), _| *b != bufnr);
+    }
+
+    /// The buffer's local marks in Vim's display order, for `:marks`.
+    pub fn local_marks(&self, bufnr: i32) -> Vec<(char, Pos)> {
+        let mut out: Vec<(char, Pos)> = self
+            .local
+            .iter()
+            .filter(|((b, _), _)| *b == bufnr)
+            .map(|((_, name), pos)| (*name, *pos))
+            .collect();
+        out.sort_by_key(|(name, _)| mark_order(*name));
+        out
+    }
+
+    /// Global marks in Vim's display order, for `:marks`.
+    pub fn global_marks(&self) -> Vec<(char, GlobalMark)> {
+        let mut out: Vec<(char, GlobalMark)> = self
+            .global
+            .iter()
+            .map(|(name, mark)| (*name, *mark))
+            .collect();
+        out.sort_by_key(|(name, _)| mark_order(*name));
+        out
     }
 
     /// Vim's `mark_adjust()` (mark.c:998): adjust marks for a line-range

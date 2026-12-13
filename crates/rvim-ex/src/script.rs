@@ -139,7 +139,12 @@ fn structural_command(line: &str) -> Option<String> {
     let canonical = lookup(&parsed.command)?.name;
     // 'enddef: value' is a dictionary key, not a command. The same guard keeps
     // 'var: 1' and similar expression lines out of the statement parser.
-    if trimmed[canonical.len().min(trimmed.len())..]
+    // The offset may land inside a multibyte character when an abbreviation
+    // was used (`ed日` looks up `edit`), in which case there is no ':' after
+    // the command either, so treat a failed slice as "no colon".
+    if trimmed
+        .get(canonical.len()..)
+        .unwrap_or("")
         .trim_start()
         .starts_with(':')
     {
@@ -1535,7 +1540,7 @@ fn try_autoload(ed: &mut Editor, env: &mut Env, state: &mut ScriptState, name: &
     if state.autoload.contains(&rel) {
         return false;
     }
-    let runtimepath = ed.options.str_or("runtimepath", "");
+    let runtimepath = ed.opt_str("runtimepath", "");
     for dir in runtimepath.split(',').filter(|d| !d.is_empty()) {
         let candidate = Path::new(dir).join(&rel);
         if candidate.is_file() {
@@ -1992,7 +1997,7 @@ fn host_builtin(
             }
             "has" => Ok(Value::Number(i64::from(host_has(ed, &s(0))))),
             "did_filetype" => Ok(Value::Number(i64::from(
-                !ed.options.str_or("filetype", "").is_empty(),
+                !ed.opt_str("filetype", "").is_empty(),
             ))),
             "expand_special" => Ok(Value::String(expand_special(ed, state, &s(0)))),
             "fnamemodify" => Ok(Value::String(fnamemodify(&s(0), &s(1), &ed.cwd))),

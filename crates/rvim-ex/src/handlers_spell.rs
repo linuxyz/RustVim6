@@ -107,7 +107,7 @@ fn append_word(path: &Path, word: &str, kind: WordKind) -> VimResult<()> {
 fn spell_info(ed: &mut Editor) -> VimResult<ExOutcome> {
     ed.spell.ensure_loaded(ed);
     let summary = ed.spell.summary();
-    let language = ed.options.str_or("spelllang", "");
+    let language = ed.opt_str("spelllang", "");
     ed.messages.info(format!(
         "spell: spelllang={language} words={} rare={} bad={} internal={}",
         summary.words, summary.rare, summary.bad, summary.internal

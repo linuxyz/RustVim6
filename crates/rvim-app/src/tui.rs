@@ -384,7 +384,7 @@ impl Tui {
             self.pending_since = None;
             return Ok(false);
         }
-        if !self.session.editor.options.bool_or("timeout", true) {
+        if !self.session.editor.opt_bool("timeout", true) {
             return Ok(false);
         }
         let limit = self
@@ -1038,7 +1038,7 @@ impl Tui {
     /// search one character before it, so a match elsewhere on the current line
     /// is found before wrapping to the next line.
     fn search(&mut self, pattern: &str, forward: bool) -> VimResult<()> {
-        let ignorecase = self.session.editor.options.bool_or("ignorecase", false);
+        let ignorecase = self.session.editor.opt_bool("ignorecase", false);
         let needle = if ignorecase {
             pattern.to_ascii_lowercase()
         } else {
@@ -1211,7 +1211,7 @@ impl Tui {
     /// vim shows the raw keys (normal.c add_to_showcmd): the count, the operator
     /// or prefix key, and in Visual mode the size of the selection.
     fn showcmd_text(&self) -> String {
-        if !self.session.editor.options.bool_or("showcmd", false) {
+        if !self.session.editor.opt_bool("showcmd", false) {
             return String::new();
         }
         // Visual mode shows the selection size instead (normal.c clear_showcmd).
@@ -1779,7 +1779,7 @@ impl Tui {
     pub fn gui_grid(&mut self, cols: usize, rows: usize) -> Grid {
         self.gui_scroll_anchors
             .retain(|id, _| self.session.editor.windows.get(*id).is_some());
-        let flags = self.session.editor.options.str_or("guioptions", "");
+        let flags = self.session.editor.opt_str("guioptions", "");
         self.set_show_tabline(flags.contains('e'));
         self.grid(cols, rows)
     }

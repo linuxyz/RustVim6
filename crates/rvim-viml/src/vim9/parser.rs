@@ -4,6 +4,7 @@
 //! lines. We first join logical lines (handling comments, backslash and
 //! operator continuations, heredocs), then parse blocks.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use rvim_core::{VimError, VimResult};
@@ -11,6 +12,43 @@ use rvim_core::{VimError, VimResult};
 use super::ast::*;
 use super::lexer::{Tok, tokenize};
 use super::types::Vim9Type;
+
+/// Maximum nesting of Vim9 blocks and expressions.
+///
+/// Both grammars are recursive (nested `if`/`while`/`def`, parentheses, list
+/// and dict literals, argument lists). A script with 20k nested parentheses or
+/// 100k nested `:if` lines used to exhaust the native stack and abort the
+/// editor; real scripts stay far below this bound. It must hold on a default
+/// 2 MiB test thread as well, where debug-build frames are large.
+const MAX_PARSE_DEPTH: u32 = 100;
+
+thread_local! {
+    static PARSE_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Keeps [`PARSE_DEPTH`] balanced on every exit path, including errors.
+struct DepthGuard;
+
+impl DepthGuard {
+    fn enter() -> Option<Self> {
+        let depth = PARSE_DEPTH.with(Cell::get);
+        if depth >= MAX_PARSE_DEPTH {
+            return None;
+        }
+        PARSE_DEPTH.with(|cell| cell.set(depth + 1));
+        Some(Self)
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        PARSE_DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+    }
+}
+
+fn too_deep() -> VimError {
+    VimError::new("E15", "Invalid expression: too deeply nested")
+}
 
 /// One logical source line after continuation/heredoc processing.
 #[derive(Clone, Debug)]
@@ -398,11 +436,66 @@ pub fn strip_comment(text: &str) -> String {
 
 fn ends_with_operator(text: &str) -> bool {
     let t = text.trim_end();
+    // A trailing '>' may close a generic type annotation instead of being a
+    // shift/comparison operator: `var cache: dict<list<dict<any>>>` is a
+    // complete declaration, but `var b = a >>` must continue. Only treat the
+    // trailing '>' as an operator when the '<'/'>' pairs on the line do not
+    // balance.
+    if t.ends_with('>') && !t.ends_with(">=") && angle_balance(t) >= 0 {
+        return false;
+    }
     const ENDS: &[&str] = &[
         ",", "(", "[", "{", "..", "&&", "||", "->", "+", "-", "*", "/", "%", "=", "?", ":", "..=",
         "==", "!=", "=~", "!~", ">=", "<=", "<<", ">>", "=>",
     ];
     ENDS.iter().any(|op| t.ends_with(op))
+}
+
+/// Net count of '<' minus '>' outside quoted strings, collapsing '<=' / '>='
+/// and '<<' / '>>' pairs. Zero or positive means the line closes as many
+/// angle brackets as it opens, i.e. a type annotation rather than a shift.
+fn angle_balance(text: &str) -> i32 {
+    let chars: Vec<char> = text.chars().collect();
+    let mut balance = 0i32;
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    i += 1;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                } else if c == '<' {
+                    if chars.get(i + 1) == Some(&'=') {
+                        i += 1;
+                    } else if chars.get(i + 1) == Some(&'<') {
+                        balance -= 2;
+                        i += 1;
+                    } else {
+                        balance += 1;
+                    }
+                } else if c == '>' {
+                    if chars.get(i + 1) == Some(&'>') {
+                        balance -= 2;
+                        i += 1;
+                    } else if chars.get(i + 1) == Some(&'=') {
+                        i += 1;
+                    } else {
+                        balance -= 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    balance
 }
 
 fn starts_with_operator(text: &str) -> bool {
@@ -884,6 +977,13 @@ impl ExprParser {
     }
 
     fn parse_expr(&mut self, min_prec: u8) -> VimResult<Expr> {
+        let Some(_depth) = DepthGuard::enter() else {
+            return Err(too_deep());
+        };
+        self.parse_expr_inner(min_prec)
+    }
+
+    fn parse_expr_inner(&mut self, min_prec: u8) -> VimResult<Expr> {
         let mut lhs = self.parse_unary()?;
         loop {
             match self.peek().clone() {
@@ -1411,6 +1511,13 @@ pub struct StmtParser<'a> {
 
 impl<'a> StmtParser<'a> {
     pub fn parse_block(&mut self, stops: &[&str]) -> VimResult<(Vec<Stmt>, Option<String>)> {
+        let Some(_depth) = DepthGuard::enter() else {
+            return Err(too_deep());
+        };
+        self.parse_block_inner(stops)
+    }
+
+    fn parse_block_inner(&mut self, stops: &[&str]) -> VimResult<(Vec<Stmt>, Option<String>)> {
         let mut out = Vec::new();
         while self.pos < self.lines.len() {
             let line = self.lines[self.pos].clone();
@@ -2604,6 +2711,25 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "var x = 1 .. 'a'");
         assert_eq!(lines[1].text, "var y = [1, 2]");
+    }
+
+    #[test]
+    fn a_generic_type_close_is_not_a_continuation() {
+        // Vim 8.2's autoload/ccomplete.vim starts with
+        //   var grepCache: dict<list<dict<any>>>
+        // The trailing '>>>' closes the type; it is not the '>>' operator, so
+        // the next line must stay a separate statement (E1097 otherwise).
+        let raw = vec![
+            "var cache: dict<list<dict<any>>>".to_string(),
+            "var after = 1".to_string(),
+            "var shifted = after >>".to_string(),
+            "  1".to_string(),
+        ];
+        let lines = prepare_lines(&raw, 1).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "var cache: dict<list<dict<any>>>");
+        assert_eq!(lines[1].text, "var after = 1");
+        assert_eq!(lines[2].text, "var shifted = after >> 1");
     }
 
     #[test]

@@ -251,7 +251,7 @@ fn vim9_autoload_function_sets_the_filetype() {
         .replace_lines(0, 1, vec!["# assembly-looking comment".to_string()])
         .unwrap();
     s.ex("call dist#ft#FTasm()").unwrap();
-    assert_eq!(s.editor.options.str_or("filetype", ""), "asm");
+    assert_eq!(s.editor.opt_str("filetype", ""), "asm");
     assert_eq!(s.report.error_count, 0);
 }
 

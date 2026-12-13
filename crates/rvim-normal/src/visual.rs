@@ -313,14 +313,14 @@ fn apply_block(ed: &mut Editor, op: char, reg: Option<char>) -> VimResult<bool> 
 /// `>`/`<` over a range: indent/dedent each line by `'shiftwidth'`.
 pub fn shift(ed: &mut Editor, range: OpRange, op: char) -> VimResult<()> {
     let shift = {
-        let sw = ed.options.num_or("shiftwidth", 8).max(0) as usize;
+        let sw = ed.opt_num("shiftwidth", 8).max(0) as usize;
         if sw == 0 {
-            ed.options.num_or("tabstop", 8).max(1) as usize
+            ed.opt_num("tabstop", 8).max(1) as usize
         } else {
             sw
         }
     };
-    let expandtab = ed.options.bool_or("expandtab", false);
+    let expandtab = ed.opt_bool("expandtab", false);
     let (first, last) = if range.linewise {
         (range.start.line, range.end.line.saturating_sub(1))
     } else {
@@ -559,7 +559,7 @@ pub fn visual_addsub(ed: &mut Editor, add: bool, count: u64) -> VimResult<bool> 
 
 /// Normal-mode `gq`/`gw` formatting helper: re-wrap the range to 'textwidth'.
 pub fn format_range(ed: &mut Editor, range: OpRange) -> VimResult<()> {
-    let width = ed.options.num_or("textwidth", 0).max(0) as usize;
+    let width = ed.opt_num("textwidth", 0).max(0) as usize;
     if width == 0 {
         return Err(VimError::new("E474", "Invalid argument: 'textwidth' is 0"));
     }

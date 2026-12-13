@@ -368,7 +368,7 @@ fn resolve_syntax_file(ed: &Editor, name: &str) -> Option<std::path::PathBuf> {
     if direct.is_file() {
         return Some(direct);
     }
-    let rtp = ed.options.str_or("runtimepath", "");
+    let rtp = ed.opt_str("runtimepath", "");
     for dir in rtp.split(',').filter(|d| !d.is_empty()) {
         let path = std::path::Path::new(dir).join(name);
         if path.is_file() {
