@@ -4,6 +4,17 @@ use rvim_app::Session;
 
 #[test]
 fn diffpatch_opens_the_patched_copy_in_diff_mode() {
+    // `:diffpatch` shells out to the external `patch` tool and reports E816
+    // when it is missing. The Windows CI runner has no patch.exe, so skip
+    // instead of failing there.
+    if std::process::Command::new("patch")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: patch tool not available");
+        return;
+    }
     let dir = std::env::temp_dir().join("rvim_m5_diffpatch");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

@@ -414,14 +414,19 @@ impl Editor {
     /// Push the buffer's 'fileformat' into the option table so `&fileformat` /
     /// `:set ff?` report what was read from the file (optiondefs.h:928 marks
     /// 'fileformat' P_RSTAT/buffer-local).
+    ///
+    /// This must be a *buffer-local* override: writing the global value made the
+    /// next new buffer inherit the previous file's format instead of the
+    /// platform default (visible on Unix, where both differ).
     pub fn sync_fileformat_option(&mut self, bufnr: i32) {
         let Ok(buf) = self.buffer(bufnr) else {
             return;
         };
         let name = buf.fileformat().vim_name();
-        let _ = self
-            .options
-            .set("fileformat", crate::OptValue::Str(name.to_string()));
+        self.buffer_opts.entry(bufnr).or_default().insert(
+            "fileformat".to_string(),
+            crate::OptValue::Str(name.to_string()),
+        );
     }
 
     // --- windows / tabpages (M5) ------------------------------------------
@@ -1446,6 +1451,21 @@ impl Editor {
         // unless the write is forced (ex_cmds.c:2311-2353).
         let readonly = self.wopt_bool("readonly", false);
         self.buffer_mut(bufnr)?.set_readonly(readonly);
+        // 'fileformat' and 'bomb' are buffer-local as well, and `fileio` writes
+        // from the buffer field: `:set ff=dos` must change the bytes on disk.
+        if let Some(ff) = self
+            .bopt_for(bufnr, "fileformat")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+        {
+            if let Ok(ff) = FileFormat::parse(&ff) {
+                self.buffer_mut(bufnr)?.set_fileformat(ff);
+            }
+        }
+        let bomb = self.bopt_for(bufnr, "bomb").ok().and_then(|v| v.as_bool());
+        if let Some(bomb) = bomb {
+            self.buffer_mut(bufnr)?.set_bomb(bomb);
+        }
         let own_file = match path {
             None => true,
             Some(p) => self.buffer(bufnr)?.name.as_deref() == Some(p),
