@@ -105,39 +105,67 @@ fn cmd_diffpatch(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir();
-    let original = dir.join(format!("rvim_patch_{}_{stamp}.orig", std::process::id()));
-    let patched = dir.join(format!("rvim_patch_{}_{stamp}.new", std::process::id()));
+    // Work in a private directory with relative file names. The `patch`
+    // program found on a Windows CI runner is an MSYS build that mangles
+    // absolute drive-letter arguments, so passing `C:\...` paths made it fail
+    // with E816; relative names are portable across GNU, BusyBox and MSYS
+    // patch builds.
+    let dir = std::env::temp_dir().join(format!("rvim_patch_{}_{stamp}", std::process::id()));
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        return Err(VimError::new(
+            "E482",
+            format!("Can't create {}: {error}", dir.display()),
+        ));
+    }
+    let cleanup = |path: &Path| {
+        let _ = std::fs::remove_dir_all(path);
+    };
+    let patch_copy = dir.join("change.patch");
+    if let Err(error) = std::fs::copy(&patchfile, &patch_copy) {
+        cleanup(&dir);
+        return Err(VimError::new(
+            "E484",
+            format!("Can't read {}: {error}", patchfile.display()),
+        ));
+    }
+    let original_name = "original.txt";
+    let original = dir.join(original_name);
     let body = rvim_buffer::fileio::serialize_buffer(ed.current_buffer());
-    std::fs::write(&original, body)
-        .map_err(|e| VimError::new("E482", format!("Can't write {}: {e}", original.display())))?;
+    if let Err(error) = std::fs::write(&original, body) {
+        cleanup(&dir);
+        return Err(VimError::new(
+            "E482",
+            format!("Can't write {}: {error}", original.display()),
+        ));
+    }
     // GNU patch also accepts `-o`, but BusyBox patch (bundled with some
     // Windows toolchains) only patches ORIGFILE in place.  Patch the temp
     // original and then open it; the user's file is never touched.
     let status = Command::new("patch")
+        .current_dir(&dir)
         .arg("-p0")
         .arg("-i")
-        .arg(&patchfile)
-        .arg(&original)
+        .arg("change.patch")
+        .arg(original_name)
         .output();
     let output_ok = matches!(&status, Ok(out) if out.status.success())
         && original.metadata().map(|m| m.len() > 0).unwrap_or(false);
     if !output_ok {
-        let _ = std::fs::remove_file(&original);
-        let _ = std::fs::remove_file(original.with_extension("rej"));
-        let _ = std::fs::remove_file(&patched);
+        let detail = match &status {
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(error) => error.to_string(),
+        };
+        cleanup(&dir);
         return Err(VimError::new(
             "E816",
-            "Cannot read patch output (is patch installed?)",
+            format!("Cannot read patch output (is patch installed?): {detail}"),
         ));
     }
     let command = format!("vsplit {}", original.display());
     crate::exec::run_line_with(ed, env, state, &command)?;
     crate::exec::run_line_with(ed, env, state, "windo diffthis")?;
     // The split has already read the file; the temp copy can go now.
-    let _ = std::fs::remove_file(&original);
-    let _ = std::fs::remove_file(original.with_extension("rej"));
-    let _ = std::fs::remove_file(&patched);
+    cleanup(&dir);
     Ok(ExOutcome::Continue)
 }
 
