@@ -15,7 +15,7 @@ fn job_output_callback_and_status() {
         "sh -c 'echo hello'"
     };
     s.ex(&format!(
-        "let g:job = job_start('{command}', {{'out_cb': {{j, m -> add(g:lines, m)}}}})"
+        "let g:job = job_start(\"{command}\", {{'out_cb': {{j, m -> add(g:lines, m)}}}})"
     ))
     .unwrap();
     let id = s.viml.env.get_var("g:job").unwrap().to_number();
@@ -57,7 +57,7 @@ fn job_string_callback_from_a_sourced_function() {
         "sh -c 'echo sourced'"
     };
     s.ex(&format!(
-        "let g:job = job_start('{command}', {{'out_cb': 'Handler'}})"
+        "let g:job = job_start(\"{command}\", {{'out_cb': 'Handler'}})"
     ))
     .unwrap();
     s.ex("sleep 300m").unwrap();
@@ -162,7 +162,7 @@ fn terminal_buffer_captures_output() {
         "sh -c 'echo terminal'"
     };
     let mut s = Session::new();
-    s.ex(&format!("let g:buf = term_start('{command}')"))
+    s.ex(&format!("let g:buf = term_start(\"{command}\")"))
         .unwrap();
     let buf = s.viml.env.get_var("g:buf").unwrap().to_number();
     assert!(buf > 0, "terminal buffer");

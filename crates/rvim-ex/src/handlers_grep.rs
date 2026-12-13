@@ -138,17 +138,26 @@ pub fn cmd_vimgrep(
     Ok(ExOutcome::Continue)
 }
 
-/// Flags end at the first whitespace or `:` (Vim accepts `/pat/gj` and
-/// `/pat/g file`).
+/// Flags end at the first whitespace or non-flag character (Vim's `:vimgrep`
+/// syntax is `/{pattern}/[g][j][a] [file]...`, so flags must follow the closing
+/// delimiter directly; a file name never carries them).
+///
+/// The old version took `tail[..cut]` up to the first whitespace *or colon* and
+/// then trimmed the leading whitespace away first, so an absolute file name was
+/// parsed as flags: a Windows path lost its `C:` and a Unix path lost
+/// everything after `trim_start` (the whole path became "flags"), and
+/// `:lvimgrep /pat/ {file}` reported E480 without searching.
 fn split_flags(tail: &str) -> (String, &str) {
-    let cut = tail
-        .find(|c: char| c.is_whitespace() || c == ':')
-        .unwrap_or(tail.len());
-    let flags: String = tail[..cut]
-        .chars()
-        .filter(|c| matches!(c, 'g' | 'j' | 'a'))
-        .collect();
-    let rest = tail[cut..].trim_start();
+    let mut flags = String::new();
+    let mut used = 0usize;
+    for (index, ch) in tail.char_indices() {
+        if ch.is_whitespace() || !matches!(ch, 'g' | 'j' | 'a') {
+            break;
+        }
+        flags.push(ch);
+        used = index + ch.len_utf8();
+    }
+    let rest = tail[used..].trim_start();
     let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
     (flags, rest)
 }
@@ -203,4 +212,30 @@ fn expand_files(ed: &Editor, files: &str) -> Vec<PathBuf> {
 #[allow(dead_code)]
 fn _path(p: &Path) -> &Path {
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_flags;
+
+    #[test]
+    fn flags_are_only_the_characters_directly_after_the_pattern() {
+        assert_eq!(
+            split_flags("j C:\\tmp\\a.txt"),
+            ("j".into(), "C:\\tmp\\a.txt")
+        );
+        assert_eq!(split_flags("gj /tmp/a.txt"), ("gj".into(), "/tmp/a.txt"));
+        assert_eq!(
+            split_flags(" C:\\Users\\r\\a.txt"),
+            ("".into(), "C:\\Users\\r\\a.txt")
+        );
+        assert_eq!(split_flags(" /tmp/a.txt"), ("".into(), "/tmp/a.txt"));
+        // A path never contributes flag characters: the old code turned
+        // `/tmp/...` into the flags "a" and lost every file.
+        assert_eq!(split_flags("/tmp/rvim_m6_vimgrep/a.txt").0, "");
+        assert_eq!(
+            split_flags("/tmp/rvim_m6_vimgrep/a.txt").1,
+            "/tmp/rvim_m6_vimgrep/a.txt"
+        );
+    }
 }

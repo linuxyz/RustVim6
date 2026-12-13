@@ -101,10 +101,8 @@ jobs:
 
       - name: Test
         shell: pwsh
-        # Advisory for now: the suite has Unix-only failures that predate the
-        # gate (job/timer tests), and the annotations from this step are how
-        # they are being tracked. Make it required once they are fixed.
-        continue-on-error: true
+        # The failure text is mirrored into annotations because job logs need
+        # a signed-in session.
         run: |
           cargo test --offline --no-fail-fast 2>&1 | Tee-Object -FilePath test-output.txt
           if ($LASTEXITCODE -ne 0) {
