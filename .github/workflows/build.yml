@@ -43,7 +43,19 @@ jobs:
         run: cargo clippy --offline --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --offline
+        shell: pwsh
+        # --no-fail-fast so one run reports every failing test, and the failure
+        # text is mirrored into annotations: job logs need sign-in, annotations
+        # do not.
+        run: |
+          cargo test --offline --no-fail-fast 2>&1 | Tee-Object -FilePath test-output.txt
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path test-output.txt -Pattern '^---- .+ stdout ----$' |
+              ForEach-Object { Write-Host "::error::$($_.Line)" }
+            Get-Content test-output.txt | Select-Object -Last 60 |
+              ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
 
       - name: Coverage check
         run: cargo run --offline -q -p rvim-tools -- coverage --check
@@ -91,9 +103,19 @@ jobs:
         run: cargo clippy --offline --all-targets -- -D warnings
 
       - name: Test
-        # The suite has never been run on Linux; make this required once it is green there.
-        continue-on-error: true
-        run: cargo test --offline
+        shell: pwsh
+        # Green on Linux since the first gated run, so it is required now. The
+        # failure text is mirrored into annotations because job logs need
+        # sign-in.
+        run: |
+          cargo test --offline --no-fail-fast 2>&1 | Tee-Object -FilePath test-output.txt
+          if ($LASTEXITCODE -ne 0) {
+            Select-String -Path test-output.txt -Pattern '^---- .+ stdout ----$' |
+              ForEach-Object { Write-Host "::error::$($_.Line)" }
+            Get-Content test-output.txt | Select-Object -Last 60 |
+              ForEach-Object { Write-Host "::error::$_" }
+            exit 1
+          }
 
       - name: Package
         shell: pwsh
