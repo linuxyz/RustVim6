@@ -19,9 +19,13 @@ for ($i = 0; $i -lt $lines.Count; $i++) {
     if ($lines[$i] -notmatch '^---- (.+) stdout ----$') { continue }
     $name = $Matches[1]
     $failing += $name
+    # The panic/assertion text follows the header, but cargo puts a blank line
+    # (the captured stdout) between them: skip blanks until the text starts and
+    # stop at the next test's header.
     $body = @()
     for ($j = $i + 1; $j -lt $lines.Count -and $body.Count -lt 3; $j++) {
-        if ($lines[$j] -match '^\s*$') { break }
+        if ($lines[$j] -match '^\s*$') { continue }
+        if ($lines[$j] -match '^---- ') { break }
         $body += $lines[$j].Trim()
     }
     $message = ($name + ' :: ' + ($body -join ' | ')).Replace("`r", ' ').Replace("`n", ' ')

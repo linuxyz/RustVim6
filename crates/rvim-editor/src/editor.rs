@@ -322,10 +322,14 @@ impl Editor {
         let id = self.next_bufnr;
         self.next_bufnr += 1;
         let mut buf = Buffer::new(id);
-        // A fresh buffer starts with the global 'fileformat' value
-        // (optiondefs.h DFLT_FF), which the buffer model uses when writing.
+        // A fresh buffer starts with the *global* 'fileformat' value
+        // (optiondefs.h DFLT_FF), not with the current buffer's local override:
+        // in Vim, editing a DOS file leaves `&g:ff` at the platform default, so
+        // `:enew` still gets that default. `Buffer::new` starts with the
+        // platform default already, which is the fallback.
         let default_ff = FileFormat::platform_default().vim_name();
-        if let Ok(ff) = FileFormat::parse(&self.opt_str("fileformat", default_ff)) {
+        let global_ff = self.options.str_or("fileformat", default_ff);
+        if let Ok(ff) = FileFormat::parse(&global_ff) {
             buf.set_fileformat(ff);
         }
         self.buffers.push(buf);
