@@ -15,7 +15,7 @@ alias syntax. Encryption/compression stays self-contained (see [docs/PLAN.md](do
 |---|---|
 | M0 | workspace, CI gates, golden-test harness `rvim --version` / `-es` |
 | M1 | headless editing core (buffers, undo tree, marks, registers, options) |
-| M2 | 589-entry Ex command table, 311 implemented (after M9), command line + completion, maps/abbrevs |
+| M2 | 589-entry Ex command table, 314 implemented (after M9), command line + completion, maps/abbrevs |
 | M3 | legacy VimL interpreter, **543/543 builtins wired** (subsystem-less ones are documented stubs), autocmd dispatch, `:source` of real runtime scripts |
 | M4 | terminal TUI (grid, keys, mappings, search, message paging, resize), CJK/wide-glyph cell layout |
 | M5 | windows/tabpages, folds, diff (`rvim -d`), quickfix/location lists, visual mode + text objects, `.` repeat, jumps/changes, viminfo, sign/textprop/popup APIs |
@@ -166,6 +166,11 @@ real Vim; see [docs/compat_deviations.md](docs/compat_deviations.md) §12.
 
 ## Constraints
 
-- `std` only: no crates.io, no `unsafe` outside the platform layer (`ARCH` §3).
+- The editor uses the Rust standard library plus exactly four third-party crates
+  (`unicode-width`, `memmap2`, `libc`, `winapi`), enforced by the dependency-allowlist
+  gate in `scripts/ci.ps1`. `unsafe` is confined to the platform layer (`rvim-gui` and
+  `rvim-termio`) plus the mmap/Win32/xattr FFI in `rvim-buffer`; each site carries a
+  documented `SAFETY` comment, and the workspace lint `unsafe_code = "deny"` applies
+  everywhere else.
 - Deterministic headless core: buffered text + keys in, document + messages out.
 - Compatibility is a continuous process: each milestone updates the three coverage tables.

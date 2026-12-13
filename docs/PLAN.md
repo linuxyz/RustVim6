@@ -246,7 +246,7 @@ M0 脚手架 ─► M1 Headless 编辑内核 ─► M2 Ex 命令体系 ─► M3
 - 性质测试：文档模型随机操作序列（插入/删除/撤销）后，重做结果必须等于直接序列结果（undo/redo 一致性）。
 
 ### CI 矩阵
-`cargo fmt --check` → `cargo clippy --all-targets` → `cargo test` → 依赖审计（仅允许 workspace + winapi）→ 黄金快照 →（可选）vim 对拍。Windows + Linux 双跑。
+`.github/workflows/build.yml` 两个作业（windows-x64 / linux-x64）先跑依赖白名单（`scripts/ci.ps1 -AllowlistOnly`）、`cargo build --release --locked` 与打包；拉取 Vim runtime 后的真实门禁为：Windows 依次 `cargo fmt --all -- --check` → `cargo clippy --offline --all-targets -- -D warnings` → `cargo test --offline` → `cargo run --offline -q -p rvim-tools -- coverage --check`；Linux 同样跑 fmt/clippy/test，但 `cargo test` 暂设 `continue-on-error: true`（套件从未在 Linux 上跑过，转绿后改为必过），fmt/clippy 仍为必过。CI 不跑完整的 `scripts/ci.ps1` 门禁，也不跑 smoke——`scripts/ci.ps1` 才是完整本地门禁：fmt、clippy、测试、依赖白名单、coverage、smoke。
 
 ---
 

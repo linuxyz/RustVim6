@@ -15,7 +15,7 @@
 | 借用检查器友好 | 文档用 `Rc<RefCell<..>>`/句柄索引代替 C 的全局 `curbuf`/`curwin` 指针网；状态集中在 `Editor`，子系统通过句柄访问。 |
 | 兼容性数据驱动 | Ex 命令表、options 表、内置函数表、事件表均为*声明式静态表*，对齐 Vim 的 `ex_cmds.h` / `optiondefs.h` / `evalfunc.c`，便于逐条核对覆盖率。 |
 | 可演进 | 先 legacy VimL 解释器（runtime 全部基于它），Vim9 script 编译/字节码作为后期独立子系统；先终端 TUI，GUI/channel/job 后置。 |
-| 安全边界 | 沙箱（sandbox）、restricted 模式（`-Z`）、textlock 等 Vim 安全机制建模为显式状态，禁止绕过。 |
+| 安全边界 | 沙箱（sandbox）、textlock 等 Vim 安全机制建模为显式状态，禁止绕过；restricted 模式（`-Z`）拒绝 `:!`/`:terminal`/`:stop`/`:suspend`（E145，其余 Vim restricted 限制未覆盖）。 |
 
 ---
 
@@ -31,13 +31,13 @@
 │ L4 应用编排         rvim-app: Editor/会话、启动序列、模式循环、  │
 │                     事件循环、作业/通道调度(后置)               │
 ├──────────────────────────────────────────────────────────────┤
-│ L3 语言/命令        rvim-viml (词法/解析/求值/函数/异常)        │
-│                     rvim-ex (Ex 命令表+执行) · rvim-normal     │
-│                     rvim-map · rvim-autocmd · rvim-cmdline     │
+│ L3 语言/命令        rvim-viml (词法/解析/求值/函数/正则)        │
+│                     rvim-ex (Ex 命令表+执行, 含搜索/替换)       │
+│                     rvim-normal · rvim-cmdline                  │
 ├──────────────────────────────────────────────────────────────┤
 │ L2 编辑领域         rvim-buffer · rvim-window · rvim-editor    │
 │                     rvim-undo · rvim-register · rvim-mark      │
-│                     rvim-search · rvim-regex · rvim-syntax(后置)│
+│                     rvim-diff · rvim-syntax                     │
 ├──────────────────────────────────────────────────────────────┤
 │ L1 基础             rvim-core (编码/文本/位置/错误/字符串表)    │
 │                     rvim-termio (ansi/console 抽象, std-only)  │
@@ -61,11 +61,11 @@
 | `ex_eval.c` `scriptfile.c` `userfunc.c` `debugger.c` | 脚本控制流/source/函数/调试 | **rvim-viml** |
 | `vim9*.c`（9.2：含 vim9class.c/vim9generics.c） | Vim9 script 编译/执行 | **rvim-viml::vim9**（M9，参考 v9.2.1398；类型化 AST 求值器，含 class/enum/interface/type alias） |
 | `option.c` `optionstr.c` `optiondefs.h`（429 项） | options | **rvim-editor::option** |
-| `autocmd.c` | 自动命令 | **rvim-autocmd**（先并入 rvim-editor） |
-| `map.c` | 映射/缩写 | **rvim-map**（先并入 rvim-editor） |
-| `regexp.c` `regexp_bt.c` `regexp_nfa.c` | 回溯/NFA 正则引擎 | **rvim-regex** |
-| `search.c` | 搜索/替换 | **rvim-search** |
-| `getchar.c` | 输入队列/键码/映射展开 | **rvim-termio::input** + rvim-map |
+| `autocmd.c` | 自动命令 | **rvim-editor::autocmd** |
+| `map.c` | 映射/缩写 | **rvim-editor::maps** / **rvim-editor::abbrev** |
+| `regexp.c` `regexp_bt.c` `regexp_nfa.c` | 回溯/NFA 正则引擎 | **rvim-viml::regex_mvp** |
+| `search.c` | 搜索/替换 | **rvim-ex**（`handlers_*`、`exec.rs`）+ **rvim-viml** |
+| `getchar.c` | 输入队列/键码/映射展开 | **rvim-termio::input** + **rvim-editor::maps** |
 | `screen.c` `drawline.c` `drawscreen.c` `ui.c` `highlight.c` | 屏幕/绘制/高亮 | **rvim-term**（TUI） |
 | `term.c` `termlib.c` `termdefs.h` `libvterm/` | termcap/内置终端 | **rvim-termio** / **rvim-term** |
 | `message.c` | 消息/回显/错误 | **rvim-termio::message** + rvim-app |
@@ -96,15 +96,14 @@ RustVim6/
 │  ├─ rvim-undo/             # L2 撤销树
 │  ├─ rvim-diff/            # L2 行级 diff（对齐 src/xdiff，M5）
 │  ├─ rvim-syntax/          # L2 语法高亮引擎：keyword/match/region、cluster、内置 20 种文件类型（M6）
-│  ├─ rvim-editor/           # L2/L4 聚合：Editor/Window/Option/Register/Mark/Mode
-│  ├─ rvim-regex/            # L2 正则（先字面量子集，后 BT/NFA）
-│  ├─ rvim-search/           # L2 搜索替换
-│  ├─ rvim-ex/               # L3 Ex 命令声明表（589 条，生成自 ex_cmds.h）+ 解析 + 执行
+│  ├─ rvim-editor/           # L2/L4 聚合：Editor/Window/Option/Register/Mark/Mode；maps/abbrev/autocmd 为内部模块
+│  ├─ rvim-ex/               # L3 Ex 命令声明表（589 条，生成自 ex_cmds.h）+ 解析 + 执行（含搜索/替换 handlers_*、exec.rs）
 │  ├─ rvim-normal/           # L3 普通模式操作符/动作/文本对象
 │  ├─ rvim-cmdline/          # L3 命令行模型：历史/补全/wildmenu（headless）
-│  ├─ rvim-viml/             # L3 VimL：词法/表达式 AST+求值/作用域/纯内置函数/正则 MVP
-│  ├─ rvim-termio/           # L1 终端后端：raw 模式/窗口尺寸/字节输入（唯一 unsafe 例外）
+│  ├─ rvim-viml/             # L3 VimL：词法/表达式 AST+求值/作用域/纯内置函数；正则引擎 src/regex_mvp.rs
+│  ├─ rvim-termio/           # L1 终端后端：raw 模式/窗口尺寸/字节输入（平台 FFI；unsafe 限于 gui/termio/buffer 的 FFI 站点）
 │  ├─ rvim-term/             # L5 屏幕层：Grid/Style/渲染布局/ANSI 绘制 + 键码解码
+│  ├─ rvim-gui/              # L5 Windows Direct2D/DirectWrite GUI 前端
 │  └─ rvim-app/              # L4 会话编排、启动 source 顺序、事件循环
 ├─ crates/rvim-tools/        # 仓库维护工具：gen-cmds / coverage / freq（std-only）
 ├─ runtime/                  # 兼容 Vim 官方 runtime（vendored，见 RUNTIME_COMPAT）
@@ -117,19 +116,31 @@ RustVim6/
 ### 3.1 crate 依赖图（无环）
 
 ```
-rvim-core ◄── rvim-buffer ◄── rvim-undo
-     ▲              ▲
-     └── rvim-diff ─┘（纯函数，无依赖，仅用 std）
-        rvim-syntax ◄── rvim-viml（复用 MVP 正则）
-     ▲              ▲
-     ├──────────────┴── rvim-editor ◄── rvim-ex ◄── rvim-normal
-     │                     ▲  ▲  ▲         ▲
-     ├─ rvim-regex ◄────────┘  │  └─────────┤
-     ├─ rvim-search ───────────┘            │
-     └─ rvim-termio            rvim-viml ────┘（viml 依赖 core/buffer 做 typval 与 getbufline）
-rvim-app 依赖以上全部领域 crate；rvim-term 依赖 termio+app；bin/rvim 依赖 app+term。
+rvim-core         无依赖
+rvim-buffer       → rvim-core（+ memmap2）
+rvim-undo         → rvim-core, rvim-buffer
+rvim-diff         无依赖（纯函数，仅用 std）
+rvim-viml         → rvim-core（正则引擎在 src/regex_mvp.rs）
+rvim-syntax       → rvim-core, rvim-viml
+rvim-editor       → rvim-core, rvim-buffer, rvim-undo, rvim-diff, rvim-syntax
+                    （+ unicode-width；maps/abbrev/autocmd 为内部模块）
+rvim-normal       → rvim-core, rvim-buffer, rvim-editor
+rvim-ex           → rvim-core, rvim-buffer, rvim-editor, rvim-normal, rvim-syntax,
+                    rvim-viml, rvim-termio（搜索/替换在 handlers_*、exec.rs）
+rvim-cmdline      → rvim-core, rvim-editor, rvim-ex
+rvim-termio       无 crate 依赖（平台 FFI 用 libc/winapi）
+rvim-term         → rvim-core, rvim-editor, rvim-termio
+rvim-app          → 以上全部领域 crate（core/buffer/editor/ex/normal/syntax/viml/
+                    cmdline/term/termio）
+rvim-gui          → rvim-app, rvim-term, rvim-editor, rvim-ex, rvim-normal,
+                    rvim-syntax, rvim-core
+bin/rvim          → rvim-app + rvim-term + rvim-gui（另含 rvim-editor/ex/termio）
 rvim-editor 依赖 rvim-syntax（每缓冲的语法状态与缓存），rvim-ex 通过它实现 `:syntax`/`:highlight`。
 ```
+
+> 搜索/替换不是独立 crate：`:s`/`:g` 与搜索地址的实现在 `rvim-ex`（`handlers_*`、`exec.rs`），
+> 正则引擎在 `rvim-viml::regex_mvp`；映射/缩写/自动命令是 `rvim-editor` 的内部模块
+> （`maps.rs`、`abbrev.rs`、`autocmd.rs`）。
 
 > 渐进落地：M1 阶段把 register/mark/map/autocmd/option 先放在 `rvim-editor` 内模块化，
 > 待接口稳定后再独立成 crate，避免过早拆分导致的接口返工。
@@ -270,7 +281,7 @@ M2 已落地**完整 589 条声明表**：`crates/rvim-ex/src/cmd_table.rs` 由 
 - 变更以行级 diff + 行内片段表达；`u`/`CTRL-R` 走树导航，`g-`/`g+` 按时间线遍历，预留 undofile 持久化格式。
 - 插入期按可撤销序列（`undolevels`、键入停顿不切断——以命令边界切段，对齐 Vim 的 `u_save` 触发点）。
 
-### 5.2 正则与搜索（rvim-regex / rvim-search）
+### 5.2 正则与搜索（rvim-viml::regex_mvp / rvim-ex）
 - 分阶段：① 字面量 + `.``*``+``?``^$``[]``\<\>` ② 分组/反向引用/贪婪非贪婪 ③ NFA 引擎与 `\v\V\m\M\C\c` 魔法级别 ④ `\zs\ze\@!` 等零宽断言。
 - API 保持与 Vim 正则语义一致（最左最长、换行处理、`\_.`），为 `:s`、`search()`、语法高亮共用。
 
@@ -278,7 +289,7 @@ M2 已落地**完整 589 条声明表**：`crates/rvim-ex/src/cmd_table.rs` 由 
 ```
 原始行 → 去注释/拆 '|'（尊重字符串/bar 标志）→ 逐命令：
   范围解析(. , % , +N , /pat/ , 标记) → 命令名(缩写匹配) → [!] [count] [register] [args]
-  → 沙箱/modifiable/restricted/textlock 守卫 → handler(ea: ExArgs) → 消息/错误
+  → 沙箱/modifiable/textlock 守卫（restricted 尚未实现）→ handler(ea: ExArgs) → 消息/错误
 ```
 错误用 `Result<(), VimError>`，错误码对齐 `errors.h`（`E488` 等），消息文本进兼容测试。
 
@@ -353,7 +364,7 @@ Window  { id (>=1000), tabpage, bufnr, cursor, top_line, left, curswant,
 |---|---|
 | 行号/列偏移始终合法（0 ≤ col ≤ 行字节长，0 ≤ line < 行数） | `Buffer` 方法内断言 + debug_assert 单测 |
 | 任意变更后 changedtick 单调递增、可撤销到任意历史序列 | 性质测试（模型对照） |
-| Ex/VimL 守卫（sandbox/modifiable/restricted）不可绕过 | 命令表 flags 驱动，统一入口检查 |
+| Ex/VimL 守卫（sandbox/modifiable/textlock）不可绕过；restricted 模式拒绝 shell/terminal/suspend（`-Z`） | 命令表 flags 驱动，统一入口检查 |
 | 核心无第三方依赖；Windows GUI 使用 winapi | CI 允许 `winapi` 绑定；核心依赖清单为空的断言测试 |
 | 与 Vim 行为偏差可枚举 | `tests/vim_compat` 特性清单 + 覆盖率统计（命令/选项/函数三张表） |
 

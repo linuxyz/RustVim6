@@ -36,6 +36,18 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File scripts/fetch-reference.ps1
 
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --offline --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --offline
+
+      - name: Coverage check
+        run: cargo run --offline -q -p rvim-tools -- coverage --check
+
       - name: Package
         shell: pwsh
         run: pwsh -NoProfile -File scripts/package.ps1 -SkipBuild -Target windows -Architecture x64 -Runtime reference/vim/runtime
@@ -71,6 +83,17 @@ jobs:
       - name: Fetch Vim runtime
         shell: pwsh
         run: pwsh -NoProfile -File scripts/fetch-reference.ps1
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --offline --all-targets -- -D warnings
+
+      - name: Test
+        # The suite has never been run on Linux; make this required once it is green there.
+        continue-on-error: true
+        run: cargo test --offline
 
       - name: Package
         shell: pwsh

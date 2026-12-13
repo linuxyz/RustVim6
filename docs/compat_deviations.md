@@ -372,6 +372,9 @@
 | assert_fails 的 {lnum}/{context} | 校验错误行号/上下文 | ⚠️ 接受但忽略（未把 SOURCING_LNUM 接入消息发射）；Vim9 官方测试因此有失败项 |
 | 官方测试 | 9.2 test_vim9_* 全量 | ⚠️ 9.2 的 class/enum/interface/typealias/generics 共 322 个 `Test_*`：26 通过（8.1%），123 个执行到结尾；9.2 的 expr/func/script/cmd/assign 尚不能完整 source；口径见 docs/VIM9.md §6 |
 | 性能基准 | 与 Vim 对拍同脚本耗时 | ❌ 未建立基准（AST 解释器预期慢于 Vim 字节码） |
+| `-Z` / `-R` 命令行标志 | `-Z` 进入 restricted 模式、`-R` 进入只读模式 | ✅ `-R` 设置全局 `'readonly'`（`:w!` 仍可覆盖）；`-Z` 拒绝 `:!`/`:terminal`/`:stop`/`:suspend`（E145），其它 Vim restricted 限制未覆盖 |
+| `:marks` | 打印标记表 | ✅ `:marks` 输出 `mark line col file/text` 表（局部标记 + 全局标记） |
+| `-es` 静默 Ex 模式 | 抑制 `:write` 状态消息与错误消息 | ⚠️ 已抑制 `:write` 状态消息，错误消息改走 stderr；`:echo`/`:echomsg` 仍输出到 stdout（Vim 会抑制） |
 
 
 ## 15. M3 内置函数收口（543/543）
