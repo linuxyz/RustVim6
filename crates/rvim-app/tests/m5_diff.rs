@@ -5,11 +5,12 @@ use rvim_app::Session;
 use rvim_app::tui::Tui;
 use rvim_term::ScriptedKeys;
 
+static NEXT_TEMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn open_two(a: &[&str], b: &[&str]) -> Session {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    // A timestamp alone can repeat for tests that start in the same clock
+    // tick; a counter keeps parallel temporary names unique.
+    let unique = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir();
     let left = dir.join(format!("rvim_m5diff_a_{unique}.txt"));
     let right = dir.join(format!("rvim_m5diff_b_{unique}.txt"));

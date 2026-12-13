@@ -16,15 +16,29 @@ fn vimgrep_fills_the_quickfix_list_and_lvimgrep_the_location_list() {
         .unwrap();
     let history = s.editor.messages.history().join("\n");
     assert!(history.contains("3 matches in 2 files"), "{history}");
-    let qf = s
-        .ex("call writefile([string(len(getqflist()))], 'C:/BUILD/RustVim6/target/tmp/vimgrep.out')")
-        .unwrap();
-    let _ = qf;
-    let text =
-        std::fs::read_to_string("C:/BUILD/RustVim6/target/tmp/vimgrep.out").unwrap_or_default();
-    assert_eq!(text.trim(), "3", "{text}");
+    // Read the list length through a variable rather than a scratch file: the
+    // old version wrote to a hard-coded absolute path that only exists on the
+    // developer's machine.
+    s.ex("let g:qf_count = len(getqflist())").unwrap();
+    assert_eq!(
+        s.viml
+            .env
+            .get_var("g:qf_count")
+            .expect("g:qf_count")
+            .to_number(),
+        3
+    );
     s.ex(&format!("lvimgrep /again/ {}", a.display())).unwrap();
     let history = s.editor.messages.history().join("\n");
     assert!(history.contains("1 match in 1 file"), "{history}");
+    s.ex("let g:loc_count = len(getloclist(0))").unwrap();
+    assert_eq!(
+        s.viml
+            .env
+            .get_var("g:loc_count")
+            .expect("g:loc_count")
+            .to_number(),
+        1
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

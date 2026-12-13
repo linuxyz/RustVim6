@@ -68,8 +68,28 @@ function Test-DependencyAllowlist {
     }
 }
 
+# Tests and scripts must not embed this machine's checkout path. A hard-coded
+# absolute path passed locally and made the first real CI test run fail.
+function Test-NoMachinePaths {
+    $hits = git grep -n -E 'C:[\\/]{1,2}BUILD|D:[\\/]{1,2}a[\\/]' -- '*.rs' '*.ps1' '*.md' '*.toml' 2>&1
+    $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        Write-Host 'machine-specific path found in tracked files:' -ForegroundColor Red
+        $hits | Write-Host
+        exit 1
+    }
+    if ($code -ne 1) {
+        Write-Host "git grep failed (exit $code): $hits" -ForegroundColor Red
+        exit 1
+    }
+    # git grep exits 1 when nothing matched: that is the success case here, and
+    # the caller must not see it as a failing command.
+    $global:LASTEXITCODE = 0
+}
+
 if ($AllowlistOnly) {
     Invoke-Gate 'dependency allowlist' { Test-DependencyAllowlist }
+    Invoke-Gate 'no machine-specific paths' { Test-NoMachinePaths }
     Write-Host 'ALLOWLIST PASSED' -ForegroundColor Green
     exit 0
 }
@@ -79,6 +99,7 @@ Invoke-Gate 'cargo clippy' { cargo clippy --offline --all-targets -- -D warnings
 Invoke-Gate 'cargo test' { cargo test --offline }
 
 Invoke-Gate 'dependency allowlist' { Test-DependencyAllowlist }
+Invoke-Gate 'no machine-specific paths' { Test-NoMachinePaths }
 
 Invoke-Gate 'coverage tables up to date' { cargo run --offline -q -p rvim-tools -- coverage --check }
 

@@ -8,12 +8,13 @@ use rvim_app::Session;
 use rvim_app::tui::Tui;
 use rvim_term::{KeySource as _, ScriptedKeys};
 
+static NEXT_TEMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Seed a buffer from a temp file so it starts unmodified (like `vim file`).
 fn open(lines: &[&str]) -> Session {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    // A timestamp alone can repeat for tests that start in the same clock
+    // tick; a counter keeps parallel temporary names unique.
+    let unique = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("rvim_tui_{unique}.txt"));
     std::fs::write(&path, lines.join("\n")).unwrap();
     let mut session = Session::new();
