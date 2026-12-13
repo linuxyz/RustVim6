@@ -7,12 +7,13 @@ fn diffpatch_opens_the_patched_copy_in_diff_mode() {
     // `:diffpatch` shells out to the external `patch` tool and reports E816
     // when it is missing. The Windows CI runner has no patch.exe, so skip
     // instead of failing there.
-    if std::process::Command::new("patch")
+    let patch_works = std::process::Command::new("patch")
         .arg("--version")
         .output()
-        .is_err()
-    {
-        eprintln!("skipped: patch tool not available");
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if !patch_works {
+        eprintln!("skipped: the external patch tool is missing or not runnable");
         return;
     }
     let dir = std::env::temp_dir().join("rvim_m5_diffpatch");
