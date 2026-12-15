@@ -1176,11 +1176,21 @@ pub fn cmd_wqall(
         .filter(|b| b.is_changed())
         .map(|b| b.id)
         .collect();
+    // `:wqall` writes every changed buffer and then quits. An unnamed changed
+    // buffer cannot be written: Vim reports E32 and does not quit (it still
+    // writes the buffers that can be written). Skipping it and quitting lost
+    // its contents.
+    let mut unnamed = false;
     for id in ids {
         crate::autodispatch::switch_buffer(ed, env, state, id)?;
-        if ed.current_buffer().name.is_some() {
-            crate::autodispatch::write_file(ed, env, state, None, p.bang)?;
+        if ed.current_buffer().name.is_none() {
+            unnamed = true;
+            continue;
         }
+        crate::autodispatch::write_file(ed, env, state, None, p.bang)?;
+    }
+    if unnamed {
+        return Err(VimError::no_name());
     }
     Ok(ExOutcome::QuitAll {
         bang: p.bang,

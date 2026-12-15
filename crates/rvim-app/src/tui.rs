@@ -212,6 +212,10 @@ pub struct Tui {
     show_tabline: bool,
     /// Pointer scrolling may leave the cursor outside the viewport until input.
     gui_scroll_anchors: std::collections::HashMap<WindowId, (i32, Pos)>,
+    /// Client grid size of the most recent frame, for GUI pointer mapping.
+    gui_frame_size: (usize, usize),
+    /// Pane and buffer position of the last GUI click, for drag anchoring.
+    gui_mouse_anchor: Option<(WindowId, Pos)>,
     last_frame: Option<Grid>,
 }
 
@@ -238,6 +242,8 @@ impl Tui {
             screen_size: (80, 24),
             show_tabline: true,
             gui_scroll_anchors: std::collections::HashMap::new(),
+            gui_frame_size: (80, 24),
+            gui_mouse_anchor: None,
             last_frame: None,
         };
         tui.seen_messages = tui.session.message_history().len();
@@ -1738,6 +1744,380 @@ impl Tui {
         self.show_tabline = show;
     }
 
+    /// Handle a left-button click at grid cell (row, col). `clicks` is 1 for a
+    /// single click, 2 for a double click, 3+ for a triple click.
+    /// Focuses the pane under the cell, puts the edit cursor at the clicked
+    /// buffer position (clamped), and for a double click selects the word under
+    /// the click (Visual mode) and for a triple click the line (Visual-line mode).
+    /// Returns true when a pane was hit.
+    pub fn gui_click(&mut self, row: usize, col: usize, clicks: u32) -> bool {
+        self.layout_gui_mouse();
+        let Some((id, rect, pane_row)) = self.gui_pane_at(row, col) else {
+            return false;
+        };
+        let text_rows = rect.text_rows().max(1);
+        let same_window = self.session.editor.windows.current_id() == id;
+        let clicks = clicks.max(1);
+        if pane_row >= text_rows {
+            // The last row of a frame is its status line: clicking it only
+            // moves focus, never the edit cursor.
+            self.gui_cancel_input_state();
+            if !same_window {
+                if self.session.editor.mode.is_insert_like() {
+                    self.finish_insert_mode();
+                }
+                if self.session.editor.mode.is_visual() {
+                    rvim_normal::visual::stop(self.editor());
+                }
+                if self.session.editor.goto_window(id).is_err() {
+                    return false;
+                }
+            }
+            self.gui_mouse_anchor = None;
+            return true;
+        }
+
+        let tabstop = self.tabstop();
+        let Some(cell) = self.gui_cell_at(id, rect, pane_row, col, tabstop) else {
+            return false;
+        };
+        let select_line = clicks >= 3;
+        // A double click past the line end is not on a word; it only moves the
+        // cursor to the end of the line.
+        let word = if clicks == 2 && cell.text && !cell.past_end {
+            let text = self.gui_line_text(id, cell.line);
+            word_run_at(&text, cell.col)
+        } else {
+            None
+        };
+        let selection = word.is_some() || select_line;
+
+        self.gui_cancel_input_state();
+        // Finish Insert/Replace before changing window or entering Visual mode.
+        // A plain click in the same pane keeps Insert mode (click-to-position).
+        if self.session.editor.mode.is_insert_like() && (selection || !same_window) {
+            self.finish_insert_mode();
+        }
+        // End any previous selection before focus changes so `'<`/`'>` are
+        // recorded in the buffer they belong to.
+        if self.session.editor.mode.is_visual() {
+            rvim_normal::visual::stop(self.editor());
+        }
+        if !same_window && self.session.editor.goto_window(id).is_err() {
+            return false;
+        }
+        self.gui_scroll_anchors.remove(&id);
+
+        let mut click_pos = Pos::new(cell.line, cell.col);
+        if cell.text && cell.past_end && self.session.editor.mode.is_insert_like() {
+            // Insert-mode clicks past the end of the line go after the last
+            // character (click-to-append), not onto it.
+            click_pos.col = self.gui_line_text(id, cell.line).len();
+        }
+        if let Some((start, end)) = word {
+            // The word start is the visual anchor and the word end the cursor,
+            // so the inclusive character-wise selection covers the whole word.
+            self.session.editor.set_cursor(Pos::new(cell.line, start));
+            let _ = rvim_normal::visual::start(self.editor(), Mode::Visual);
+            self.session.editor.set_cursor(Pos::new(cell.line, end));
+        } else if select_line {
+            // Visual-line selection of the clicked line. The cursor goes to the
+            // line end so the line is highlighted by the existing character-span
+            // selection renderer; linewise operators only use the line range.
+            self.session.editor.set_cursor(Pos::new(cell.line, 0));
+            let _ = rvim_normal::visual::start(self.editor(), Mode::VisualLine);
+            let end = self.gui_line_select_end(id, rect, cell.line, tabstop);
+            self.session.editor.set_cursor(end);
+        } else {
+            self.session.editor.set_cursor(click_pos);
+        }
+        self.gui_mouse_anchor = Some((id, click_pos));
+        true
+    }
+
+    /// Extend a left-button drag to grid cell (row, col): starts a character-wise
+    /// visual selection anchored at the last `gui_click` position when not already
+    /// in Visual mode, then moves the active end to the cell. Returns true when a
+    /// pane was hit.
+    pub fn gui_drag(&mut self, row: usize, col: usize) -> bool {
+        let Some((id, anchor_pos)) = self.gui_mouse_anchor else {
+            return false;
+        };
+        let Some(rect) = self.gui_pane_rect(id) else {
+            self.gui_mouse_anchor = None;
+            return false;
+        };
+        // A drag that leaves the clicked pane is clamped to that pane.
+        let (row, col) = self.gui_clamp_to_pane(rect, row, col);
+        let pane_row = row
+            .saturating_sub(self.gui_tabline_rows())
+            .saturating_sub(rect.row);
+        let tabstop = self.tabstop();
+        let Some(cell) = self.gui_cell_at(id, rect, pane_row, col, tabstop) else {
+            return false;
+        };
+        let target = Pos::new(cell.line, cell.col);
+
+        self.gui_cancel_input_state();
+        let same_window = self.session.editor.windows.current_id() == id;
+        if !same_window {
+            // Finish transient modes in their own window before focusing the
+            // pane in which the drag started.
+            if self.session.editor.mode.is_insert_like() {
+                self.finish_insert_mode();
+            }
+            if self.session.editor.mode.is_visual() {
+                rvim_normal::visual::stop(self.editor());
+            }
+            if self.session.editor.goto_window(id).is_err() {
+                return false;
+            }
+        }
+        self.gui_scroll_anchors.remove(&id);
+
+        if self.session.editor.mode.is_visual() {
+            // Extend the active end; the anchor (word start, line start or the
+            // last click position) stays where the selection put it.
+            self.session.editor.set_cursor(target);
+        } else {
+            if self.session.editor.mode.is_insert_like() {
+                self.finish_insert_mode();
+            }
+            // `visual::start` anchors at the current cursor, so park it at the
+            // remembered click position first.
+            let anchor = self.session.editor.current_buffer().clamp_pos(anchor_pos);
+            self.session.editor.set_cursor(anchor);
+            if rvim_normal::visual::start(self.editor(), Mode::Visual).is_err() {
+                return false;
+            }
+            self.session.editor.set_cursor(target);
+        }
+        true
+    }
+
+    /// Row of the first pane in the client grid (the tabline row, when shown).
+    fn gui_tabline_rows(&self) -> usize {
+        usize::from(self.show_tabline && self.session.editor.tabpage_count() > 1)
+    }
+
+    /// Recompute the pane geometry of the last painted client size.
+    fn layout_gui_mouse(&mut self) {
+        let (cols, rows) = self.gui_frame_size;
+        let tabline_rows = self.gui_tabline_rows();
+        let avail = rows.saturating_sub(1 + tabline_rows).max(2);
+        let _ = self.session.editor.refresh_folds_for_current_window();
+        let _ = self.session.editor.diff_update();
+        self.session.editor.layout_windows(avail, cols);
+    }
+
+    /// Pane under a client-grid cell: (window, rect, row inside the frame).
+    fn gui_pane_at(&self, row: usize, col: usize) -> Option<(WindowId, Rect, usize)> {
+        let pane_row = row.checked_sub(self.gui_tabline_rows())?;
+        let windows = &self.session.editor.windows;
+        let rects = windows.rects();
+        for id in windows.ids() {
+            let rect = rects
+                .get(&id)
+                .copied()
+                .or_else(|| windows.get(id).map(|win| win.rect))?;
+            let inside_rows = pane_row >= rect.row && pane_row < rect.row + rect.rows;
+            let inside_cols = col >= rect.col && col < rect.col + rect.cols;
+            if inside_rows && inside_cols {
+                return Some((id, rect, pane_row - rect.row));
+            }
+        }
+        None
+    }
+
+    /// Last layout rectangle of a window of the current tabpage.
+    fn gui_pane_rect(&self, id: WindowId) -> Option<Rect> {
+        let windows = &self.session.editor.windows;
+        if !windows.ids().contains(&id) {
+            return None;
+        }
+        windows
+            .rects()
+            .get(&id)
+            .copied()
+            .or_else(|| windows.get(id).map(|win| win.rect))
+    }
+
+    /// Clamp a client-grid cell into the text rows of a pane's frame.
+    fn gui_clamp_to_pane(&self, rect: Rect, row: usize, col: usize) -> (usize, usize) {
+        let tabline_rows = self.gui_tabline_rows();
+        let text_rows = rect.text_rows().max(1);
+        let top = rect.row.saturating_add(tabline_rows);
+        let bottom = top.saturating_add(text_rows.saturating_sub(1));
+        let left = rect.col;
+        let right = rect.col.saturating_add(rect.cols.saturating_sub(1));
+        (
+            row.clamp(top, bottom.max(top)),
+            col.clamp(left, right.max(left)),
+        )
+    }
+
+    /// Gutter width of a window: number, fold and sign columns (`pane_for`).
+    fn gui_gutter(&self, id: WindowId) -> usize {
+        let ed = &self.session.editor;
+        let Some(win) = ed.windows.get(id) else {
+            return 0;
+        };
+        let line_count = ed.buffer(win.bufnr).map(|b| b.line_count()).unwrap_or(1);
+        let number = ed.wopt_for_bool(id, "number", false);
+        let relative = ed.wopt_for_bool(id, "relativenumber", false);
+        let number_width = if number || relative {
+            gutter_width(true, line_count)
+        } else {
+            0
+        };
+        number_width + self.foldcolumn_width(id) + self.sign_column(id, win.bufnr, line_count).0
+    }
+
+    /// Buffer line and text-vs-other kind shown on a pane text row.
+    fn gui_row_at(&self, id: WindowId, rect: Rect, row: usize) -> Option<GuiRow> {
+        let ed = &self.session.editor;
+        let win = ed.windows.get(id)?;
+        let line_count = ed.buffer(win.bufnr).map(|b| b.line_count()).unwrap_or(1);
+        let text_rows = rect.text_rows().max(1);
+        let mut index = 0usize;
+        let mut line = win.top_line;
+        while index < text_rows {
+            if line >= line_count {
+                return Some(GuiRow::Other(line_count.saturating_sub(1)));
+            }
+            // Diff filler rows keep both sides aligned (diff.c diff_check_fill).
+            let (fillers, _changed) = ed.diff_filler(id, line);
+            for _ in 0..fillers {
+                if index >= text_rows {
+                    break;
+                }
+                if index == row {
+                    return Some(GuiRow::Other(line));
+                }
+                index += 1;
+            }
+            if index >= text_rows {
+                break;
+            }
+            if let Some((end, _label)) = self.fold_row(id, line) {
+                if index == row {
+                    return Some(GuiRow::Other(line));
+                }
+                index += 1;
+                line = end + 1;
+                continue;
+            }
+            if index == row {
+                return Some(GuiRow::Text(line));
+            }
+            index += 1;
+            line += 1;
+        }
+        Some(GuiRow::Other(line_count.saturating_sub(1)))
+    }
+
+    /// Map a client-grid cell inside a pane to its buffer position.
+    fn gui_cell_at(
+        &self,
+        id: WindowId,
+        rect: Rect,
+        pane_row: usize,
+        col: usize,
+        tabstop: usize,
+    ) -> Option<GuiCell> {
+        let row = self.gui_row_at(id, rect, pane_row)?;
+        let ed = &self.session.editor;
+        let win = ed.windows.get(id)?;
+        let text_start = rect.col.saturating_add(self.gui_gutter(id));
+        let (line, text) = match row {
+            GuiRow::Text(line) if col >= text_start => (line, true),
+            other => (other.line(), false),
+        };
+        if !text {
+            return Some(GuiCell {
+                line,
+                col: 0,
+                text: false,
+                past_end: false,
+            });
+        }
+        let raw = ed
+            .buffer(win.bufnr)
+            .ok()
+            .and_then(|b| b.line_str(line).ok())
+            .unwrap_or("");
+        let text_cell = col.saturating_sub(text_start);
+        let char_col = char_col_at_display(raw, tabstop, win.left, text_cell);
+        let target = win.left.saturating_add(text_cell);
+        let past_end = target >= display_col(raw, raw.len(), tabstop);
+        Some(GuiCell {
+            line,
+            col: rvim_core::text::char_col_to_byte(raw, char_col),
+            text: true,
+            past_end,
+        })
+    }
+
+    /// Line text of a window's buffer, or an empty string when unreadable.
+    fn gui_line_text(&self, id: WindowId, line: usize) -> String {
+        let ed = &self.session.editor;
+        ed.windows
+            .get(id)
+            .and_then(|win| {
+                ed.buffer(win.bufnr)
+                    .ok()
+                    .and_then(|b| b.line_str(line).ok())
+            })
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// Cursor position at the end of a line for a triple-click selection.
+    fn gui_line_select_end(&self, id: WindowId, rect: Rect, line: usize, tabstop: usize) -> Pos {
+        let raw = self.gui_line_text(id, line);
+        let Some(win) = self.session.editor.windows.get(id) else {
+            return Pos::new(line, 0);
+        };
+        let text_cols = rect.cols.saturating_sub(self.gui_gutter(id));
+        if text_cols == 0 {
+            return Pos::new(line, 0);
+        }
+        let width = display_col(&raw, raw.len(), tabstop);
+        let last_visible = win.left.saturating_add(text_cols - 1);
+        if width <= last_visible {
+            // End of the line is on screen: park at EOL so the character-span
+            // selection renderer covers the whole line.
+            Pos::new(line, raw.len())
+        } else {
+            // Long line: use the last visible cell so the viewport does not
+            // scroll right while the whole visible row is selected.
+            let char_col = char_col_at_display(&raw, tabstop, win.left, text_cols - 1);
+            Pos::new(line, rvim_core::text::char_col_to_byte(&raw, char_col))
+        }
+    }
+
+    /// Cancel transient input state before a mouse action.
+    fn gui_cancel_input_state(&mut self) {
+        self.pending_keys.clear();
+        self.pending_op = None;
+        self.visual_pending = None;
+        self.pending_since = None;
+        self.cmdline = None;
+        self.wildmenu = None;
+        self.history_saved = None;
+        self.session.normal.cancel_pending();
+        self.session.normal.clear_visual_count();
+        if matches!(
+            self.session.editor.mode,
+            Mode::CommandLine
+                | Mode::MotionPending { .. }
+                | Mode::OperatorPending
+                | Mode::RegisterPending
+        ) {
+            self.session.editor.mode = Mode::Normal;
+        }
+    }
+
     /// Scroll one GUI pane without moving the edit cursor or changing focus.
     pub fn gui_scroll_to(&mut self, id: WindowId, top: usize) -> bool {
         let Some(win) = self.session.editor.windows.get(id) else {
@@ -1789,6 +2169,7 @@ impl Tui {
         self.refresh_theme();
         let cols = cols.max(1);
         let rows = rows.max(1);
+        self.gui_frame_size = (cols, rows);
         let tabpages = self.session.editor.tabpage_count();
         let tabline_rows = usize::from(self.show_tabline && tabpages > 1);
         let avail = rows.saturating_sub(1 + tabline_rows).max(2);
@@ -2113,6 +2494,93 @@ impl Tui {
     }
 }
 
+/// What a pane text row shows for pointer mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuiRow {
+    /// A real buffer line: clicks in the text area can address a column.
+    Text(usize),
+    /// A gutter, fold summary, diff filler or end-of-buffer row: the cursor
+    /// goes to this line at column 0.
+    Other(usize),
+}
+
+impl GuiRow {
+    fn line(self) -> usize {
+        match self {
+            GuiRow::Text(line) | GuiRow::Other(line) => line,
+        }
+    }
+}
+
+/// One client cell mapped into a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuiCell {
+    /// Buffer line the cell belongs to.
+    line: usize,
+    /// Byte column (`Pos.col` units) of the character under the cell; 0 for
+    /// gutter, fold, filler and end-of-buffer rows.
+    col: usize,
+    /// True when the cell is in the text area of a real buffer line.
+    text: bool,
+    /// True when the cell is past the last display cell of the line.
+    past_end: bool,
+}
+
+/// Character column (0-based char index) under a pane-relative display cell.
+///
+/// `left` is the horizontal scroll offset in display cells (`win.left`), so
+/// `target_cell` is measured from the first visible text cell. Tabs advance to
+/// the next `tabstop`, wide characters occupy `rvim_term::char_width` cells and
+/// control characters render as `^X`, like `visible_cells`. Clicks past the end
+/// clamp to the last character, matching Normal-mode cursor placement.
+fn char_col_at_display(text: &str, tabstop: usize, left: usize, target_cell: usize) -> usize {
+    let target = left.saturating_add(target_cell);
+    let tabstop = tabstop.clamp(1, 1000);
+    let mut col = 0usize;
+    let mut last = 0usize;
+    for (index, ch) in text.chars().enumerate() {
+        let width = match ch {
+            '\t' => tabstop - col % tabstop,
+            '\u{7f}' => 2,
+            c if (c as u32) < 0x20 => 2,
+            c => rvim_term::char_width(c),
+        };
+        if width == 0 {
+            continue;
+        }
+        last = index;
+        if target < col + width {
+            return index;
+        }
+        col += width;
+    }
+    last
+}
+
+/// Byte range (word start, start of last character) of the word run at byte `col`.
+///
+/// Word characters follow `rvim_core::charclass::word_class` (Vim's default
+/// keyword/word-motion classes); a run is a maximal span of one class. Returns
+/// `None` on whitespace or punctuation, where a double click only positions the
+/// cursor.
+fn word_run_at(text: &str, col: usize) -> Option<(usize, usize)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let index = chars.iter().position(|(byte, _)| *byte == col)?;
+    let class = rvim_core::charclass::word_class(chars[index].1);
+    if class < 2 {
+        return None;
+    }
+    let mut first = index;
+    while first > 0 && rvim_core::charclass::word_class(chars[first - 1].1) == class {
+        first -= 1;
+    }
+    let mut last = index;
+    while last + 1 < chars.len() && rvim_core::charclass::word_class(chars[last + 1].1) == class {
+        last += 1;
+    }
+    Some((chars[first].0, chars[last].0))
+}
+
 enum Expand {
     Waiting,
     Replaced(Vec<Key>),
@@ -2225,5 +2693,45 @@ mod tests {
         tui.session.editor.set_cursor(Pos::new(0, 7));
         let status = tui.statusline_for(id, 80, 10);
         assert!(status.contains("1,6"), "{status}");
+    }
+
+    #[test]
+    fn char_col_at_display_handles_tabs_and_wide_cells() {
+        // "a\tb": the tab fills cells 1..7 and 'b' starts at cell 8.
+        assert_eq!(char_col_at_display("a\tb", 8, 0, 0), 0);
+        assert_eq!(char_col_at_display("a\tb", 8, 0, 1), 1);
+        assert_eq!(char_col_at_display("a\tb", 8, 0, 7), 1);
+        assert_eq!(char_col_at_display("a\tb", 8, 0, 8), 2);
+        // "a中b": 中 spans cells 1 and 2; 'b' is at cell 3.
+        assert_eq!(char_col_at_display("a中b", 8, 0, 1), 1);
+        assert_eq!(char_col_at_display("a中b", 8, 0, 2), 1);
+        assert_eq!(char_col_at_display("a中b", 8, 0, 3), 2);
+        // Control characters render as two cells (^X), as in visible_cells.
+        assert_eq!(char_col_at_display("a\u{1}b", 8, 0, 1), 1);
+        assert_eq!(char_col_at_display("a\u{1}b", 8, 0, 3), 2);
+    }
+
+    #[test]
+    fn char_col_at_display_accounts_for_left_scroll_and_past_end() {
+        // Pane column 0 is absolute display cell `left`.
+        assert_eq!(char_col_at_display("0123456789", 8, 4, 0), 4);
+        assert_eq!(char_col_at_display("0123456789", 8, 4, 5), 9);
+        assert_eq!(char_col_at_display("0123456789", 8, 4, 6), 9);
+        // Scrolling into the middle of a wide character still maps to it.
+        assert_eq!(char_col_at_display("中x", 8, 1, 0), 0);
+        assert_eq!(char_col_at_display("中x", 8, 1, 1), 1);
+        // Past the end (and empty lines) clamp to the last character.
+        assert_eq!(char_col_at_display("abc", 8, 0, 100), 2);
+        assert_eq!(char_col_at_display("", 8, 0, 3), 0);
+    }
+
+    #[test]
+    fn word_run_at_selects_word_characters_only() {
+        assert_eq!(word_run_at("alpha beta", 8), Some((6, 9)));
+        assert_eq!(word_run_at("foo_bar baz", 2), Some((0, 6)));
+        assert_eq!(word_run_at("alpha beta", 5), None);
+        assert_eq!(word_run_at("a-b", 1), None);
+        assert_eq!(word_run_at("中文 x", 0), Some((0, 3)));
+        assert_eq!(word_run_at("", 0), None);
     }
 }

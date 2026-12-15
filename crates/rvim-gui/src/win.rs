@@ -4,7 +4,7 @@
 //! the native window, maps Win32 input to Key values, and paints the Grid with
 //! Direct2D/DirectWrite.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -16,7 +16,7 @@ use rvim_app::Session;
 use rvim_app::tui::Tui;
 use rvim_core::Pos;
 use rvim_editor::maps::Key;
-use rvim_editor::{Mode, RegType, Register, WindowId};
+use rvim_editor::{Editor, Mode, RegType, Register, WindowId};
 use rvim_normal::operators::{OpRange, yank_range};
 use rvim_syntax::highlight::HlColor;
 use rvim_term::{Color, Style};
@@ -60,6 +60,9 @@ use winapi::um::winbase::{GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, Gl
 use winapi::um::wingdi::LOGFONTW;
 use winapi::um::winuser::*;
 
+/// Owner HWND for the native font dialog. The GUI runs one top-level window per
+/// process, so a single value is sufficient; it is cleared when the window is
+/// destroyed.
 static DIALOG_OWNER: AtomicIsize = AtomicIsize::new(0);
 
 const GCS_RESULTSTR: DWORD = 0x0800;
@@ -98,6 +101,29 @@ const DEFAULT_FG: (u8, u8, u8) = (212, 212, 212);
 const DEFAULT_BG: (u8, u8, u8) = (30, 30, 30);
 const BASE_FONT_POINTS: f32 = 12.0;
 const DEFAULT_FONT: &str = "Consolas";
+/// Idle DirectWrite layout reuse: a screen has far fewer distinct text runs than
+/// a scroll or redraw issues, so caching them avoids recreating every layout on
+/// each frame.
+const LAYOUT_CACHE_CAPACITY: usize = 512;
+
+/// Points (1/72 in) to device pixels at the effective window DPI.
+fn points_to_px(points: f32, dpi: u32) -> f32 {
+    points * dpi.max(96) as f32 / 72.0
+}
+
+/// Underline stroke width in device pixels at the window's scale: 1 px at 100%
+/// and 2 px at 150%/200% so the line keeps its weight relative to the glyphs.
+fn underline_thickness(scale: f32) -> f32 {
+    scale.max(1.0).round()
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LayoutKey {
+    format: usize,
+    cell_w: u32,
+    cell_h: u32,
+    text: String,
+}
 
 fn log(message: &str) {
     if let Ok(path) = std::env::var("RVIM_GUI_LOG") {
@@ -138,7 +164,10 @@ struct Gui {
     font_spec: String,
     wide_spec: String,
     brushes: HashMap<u32, *mut ID2D1SolidColorBrush>,
+    layout_cache: HashMap<LayoutKey, *mut IDWriteTextLayout>,
+    layout_order: VecDeque<LayoutKey>,
     scale: f32,
+    dpi: u32,
     cell_w: f32,
     cell_h: f32,
     cols: usize,
@@ -161,6 +190,20 @@ struct Gui {
     tracking_mouse: bool,
     wheel_remainder: i32,
     pending_surrogate: Option<u16>,
+    /// The last `WM_CHAR` already delivered by `WM_SYSCHAR` (AltGr and Alt
+    /// characters), so a following duplicate `WM_CHAR` is ignored.
+    syschar_emitted: Option<u32>,
+    /// IME composition window anchor last sent, and whether it must be re-sent
+    /// (focus, DPI, or font change).
+    ime_anchor: Option<(i32, i32)>,
+    ime_dirty: bool,
+    /// True while a left-button text drag owns the mouse capture.
+    drag_selecting: bool,
+    last_title: String,
+    /// Last left-button click: (time, grid row, grid column, click count). A
+    /// second `WM_LBUTTONDBLCLK` on the same cell turns a double click into a
+    /// triple click (Windows reports both as `WM_LBUTTONDBLCLK`).
+    last_click: Option<(Instant, usize, usize, u32)>,
 }
 
 impl Gui {
@@ -203,7 +246,7 @@ impl Gui {
         }
         let dwrite = unknown as *mut IDWriteFactory;
 
-        let formats = match make_formats(dwrite, 1.0, &parse_font("")) {
+        let formats = match make_formats(dwrite, 96, &parse_font("")) {
             Ok(formats) => formats,
             Err(error) => {
                 unsafe {
@@ -230,7 +273,10 @@ impl Gui {
             font_spec: String::new(),
             wide_spec: String::new(),
             brushes: HashMap::new(),
+            layout_cache: HashMap::new(),
+            layout_order: VecDeque::new(),
             scale: 1.0,
+            dpi: 96,
             cell_w: 9.0,
             cell_h: 18.0,
             cols: 80,
@@ -253,12 +299,19 @@ impl Gui {
             tracking_mouse: false,
             wheel_remainder: 0,
             pending_surrogate: None,
+            syschar_emitted: None,
+            ime_anchor: None,
+            ime_dirty: true,
+            drag_selecting: false,
+            last_title: String::new(),
+            last_click: None,
         })
     }
 
     fn cleanup(&mut self) {
         unsafe {
             self.clear_brushes();
+            self.clear_layout_cache();
             release(self.rt);
             self.rt = null_mut();
             for format in self.formats.drain(..) {
@@ -290,6 +343,15 @@ impl Gui {
         }
     }
 
+    fn clear_layout_cache(&mut self) {
+        unsafe {
+            for (_, layout) in self.layout_cache.drain() {
+                release(layout);
+            }
+        }
+        self.layout_order.clear();
+    }
+
     fn on_size(&mut self, width: i32, height: i32) {
         if width <= 0 || height <= 0 {
             return;
@@ -311,7 +373,9 @@ impl Gui {
     }
 
     fn update_metrics_at(&mut self, dpi: u32) {
-        let scale = dpi.max(96) as f32 / 96.0;
+        let dpi = dpi.max(96);
+        self.dpi = dpi;
+        let scale = dpi as f32 / 96.0;
         let font_spec = self.tui.session.editor.opt_str("guifont", "");
         let wide_spec = self.tui.session.editor.opt_str("guifontwide", "");
         if (scale - self.scale).abs() > 0.01
@@ -319,13 +383,13 @@ impl Gui {
             || wide_spec != self.wide_spec
         {
             let font = parse_font(&font_spec);
-            if let Ok(formats) = make_formats(self.dwrite, scale, &font) {
+            if let Ok(formats) = make_formats(self.dwrite, dpi, &font) {
                 // Explicit wide-font sizes must survive a primary-font change.
                 let fallback_formats = if wide_spec.is_empty() {
                     Vec::new()
                 } else {
                     let wide_font = parse_font_with_default(&wide_spec, font.points);
-                    make_formats(self.dwrite, scale, &wide_font).unwrap_or_default()
+                    make_formats(self.dwrite, dpi, &wide_font).unwrap_or_default()
                 };
                 let primary_face = formats
                     .first()
@@ -352,9 +416,13 @@ impl Gui {
                 self.primary_face = primary_face;
                 self.fallback_face = fallback_face;
                 self.glyph_cache.clear();
+                self.clear_layout_cache();
                 self.scale = scale;
                 self.font_spec = font_spec;
                 self.wide_spec = wide_spec;
+                // The IME composition window renders with its own LOGFONT, so a
+                // font or DPI change must re-send it.
+                self.ime_dirty = true;
             }
         }
 
@@ -441,7 +509,12 @@ impl Gui {
         self.update_metrics();
         let grid = self.tui.gui_grid(self.cols, self.rows);
         self.update_scrollbars();
-        let bg = d2d_color(DEFAULT_BG);
+        self.update_title();
+        // Clear with the resolved `Normal` background so the area behind the
+        // grid matches the colorscheme (and any fractional remainder at the
+        // right/bottom edge) instead of the hardcoded default.
+        let (_, clear_bg) = self.normal_colors();
+        let bg = d2d_color(clear_bg);
         unsafe {
             (*self.rt).BeginDraw();
             (*self.rt).Clear(&bg);
@@ -494,7 +567,7 @@ impl Gui {
                 let x = start as f32 * self.cell_w;
                 let y = row as f32 * self.cell_h;
                 let width = span as f32 * self.cell_w;
-                if bg != DEFAULT_BG {
+                if bg != clear_bg {
                     let rect = D2D1_RECT_F {
                         left: x,
                         top: y,
@@ -510,11 +583,16 @@ impl Gui {
                     self.draw_text(&text, x, y, fg, style, font);
                 }
                 if style.underline {
+                    // Scale the underline with the DPI/font scale: at 100% this
+                    // is the original 1 px line at cell_h-2, at 200% a 2 px line
+                    // that still sits on the glyph baseline.
+                    let thickness = underline_thickness(self.scale);
+                    let bottom = y + self.cell_h - thickness;
                     let rect = D2D1_RECT_F {
                         left: x,
-                        top: y + self.cell_h - 2.0,
+                        top: bottom - thickness,
                         right: x + width,
-                        bottom: y + self.cell_h - 1.0,
+                        bottom,
                     };
                     let brush = self.brush(fg);
                     if !brush.is_null() {
@@ -527,7 +605,14 @@ impl Gui {
         if let Some((row, col)) = grid.cursor() {
             self.cursor_px = (col as f32 * self.cell_w, row as f32 * self.cell_h);
             if self.focused {
-                self.update_ime_window();
+                // Re-position the IME windows only when the caret moved or the
+                // font/DPI/focus changed, not on every painted frame.
+                let anchor = (self.cursor_px.0 as i32, self.cursor_px.1 as i32);
+                if self.ime_dirty || self.ime_anchor != Some(anchor) {
+                    self.update_ime_window();
+                    self.ime_anchor = Some(anchor);
+                    self.ime_dirty = false;
+                }
             }
             if self.focused && self.blink_on && row < self.rows && col < self.cols {
                 let cell = grid.cell(row, col).map(|cell| (cell.ch, cell.style));
@@ -617,7 +702,8 @@ impl Gui {
     }
 
     fn draw_scrollbars(&mut self) {
-        for bar in self.scrollbars.clone() {
+        for index in 0..self.scrollbars.len() {
+            let bar = self.scrollbars[index];
             let active = self
                 .scroll_drag
                 .is_some_and(|drag| drag.window == bar.window);
@@ -734,6 +820,16 @@ impl Gui {
             };
             self.tracking_mouse = unsafe { TrackMouseEvent(&mut track) != 0 };
         }
+        if self.drag_selecting {
+            // Left-button drag: extend the Visual selection to the cell under
+            // the pointer (the Tui clamps to the pane where the drag started).
+            let (row, col) = self.grid_cell_at(x, y);
+            if self.tui.gui_drag(row, col) {
+                unsafe { InvalidateRect(self.hwnd, null(), 0) };
+            }
+            unsafe { SetCursor(LoadCursorW(null_mut(), IDC_IBEAM)) };
+            return;
+        }
         let hover = self.scrollbar_at(x, y).map(|bar| bar.window);
         if hover != self.scroll_hover {
             self.scroll_hover = hover;
@@ -754,6 +850,98 @@ impl Gui {
                     IDC_IBEAM
                 },
             ));
+        }
+    }
+
+    /// Client pixel -> client grid cell. Negative and fractional coordinates
+    /// clamp to the first cell; the Tui clamps past-the-end cells itself.
+    fn grid_cell_at(&self, x: f32, y: f32) -> (usize, usize) {
+        let col = (x.max(0.0) / self.cell_w).floor() as usize;
+        let row = (y.max(0.0) / self.cell_h).floor() as usize;
+        (row, col)
+    }
+
+    /// Left-button press. A scrollbar drag wins over text; otherwise the click
+    /// moves the cursor / starts a selection in the clicked pane and arms a
+    /// text drag until the button is released.
+    fn on_lbutton_down(&mut self, x: f32, y: f32, double_click: bool) {
+        self.pointer_position = Some((x, y));
+        if self.on_scrollbar_down(x, y) {
+            return;
+        }
+        let (row, col) = self.grid_cell_at(x, y);
+        let now = Instant::now();
+        let clicks = if double_click {
+            let interval = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }));
+            match self.last_click {
+                Some((at, last_row, last_col, count))
+                    if last_row == row
+                        && last_col == col
+                        && count >= 2
+                        && now.duration_since(at) <= interval =>
+                {
+                    (count + 1).min(4)
+                }
+                _ => 2,
+            }
+        } else {
+            1
+        };
+        self.last_click = Some((now, row, col, clicks));
+        if self.tui.gui_click(row, col, clicks) {
+            self.drag_selecting = true;
+            self.blink_on = true;
+            self.blink_initial = true;
+            self.last_blink = Instant::now();
+            self.scroll_activity = Instant::now();
+            unsafe {
+                SetFocus(self.hwnd);
+                SetCapture(self.hwnd);
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+
+    fn on_lbutton_up(&mut self, x: f32, y: f32) {
+        self.pointer_position = Some((x, y));
+        if self.drag_selecting {
+            self.drag_selecting = false;
+            unsafe {
+                if GetCapture() == self.hwnd {
+                    ReleaseCapture();
+                }
+            }
+            return;
+        }
+        if self.scroll_drag.is_some() {
+            self.cancel_scroll_drag();
+            self.scroll_activity = Instant::now();
+            unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        }
+    }
+
+    /// Middle click pastes register `*` at the clicked position.
+    fn on_mbutton_down(&mut self, x: f32, y: f32) {
+        self.pointer_position = Some((x, y));
+        let (row, col) = self.grid_cell_at(x, y);
+        if self.tui.gui_click(row, col, 1) {
+            self.paste_clipboard();
+            unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        }
+    }
+
+    /// Cancel any in-progress text drag or scrollbar drag and release the
+    /// capture we own (native move/resize loops also capture this HWND, so the
+    /// capture is only released when it is ours).
+    fn cancel_pointer_drag(&mut self) {
+        self.cancel_scroll_drag();
+        if self.drag_selecting {
+            self.drag_selecting = false;
+            unsafe {
+                if !self.hwnd.is_null() && GetCapture() == self.hwnd {
+                    ReleaseCapture();
+                }
+            }
         }
     }
 
@@ -832,26 +1020,48 @@ impl Gui {
         if format.is_null() {
             return;
         }
-        let wide: Vec<u16> = text.encode_utf16().collect();
         let display_width: usize = text
             .chars()
             .map(|ch| rvim_term::char_width(ch).max(1))
             .sum();
-        let max_w = display_width as f32 * self.cell_w + 4.0;
-        let mut layout: *mut IDWriteTextLayout = null_mut();
-        let hr = unsafe {
-            (*self.dwrite).CreateTextLayout(
-                wide.as_ptr(),
-                wide.len() as u32,
-                format,
-                max_w,
-                self.cell_h * 1.5,
-                &mut layout,
-            )
+        let key = LayoutKey {
+            format: format as usize,
+            cell_w: self.cell_w.to_bits(),
+            cell_h: self.cell_h.to_bits(),
+            text: text.to_string(),
         };
-        if hr < 0 || layout.is_null() {
-            return;
-        }
+        let layout = match self.layout_cache.get(&key).copied() {
+            Some(layout) => layout,
+            None => {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let max_w = display_width as f32 * self.cell_w + 4.0;
+                let mut layout: *mut IDWriteTextLayout = null_mut();
+                let hr = unsafe {
+                    (*self.dwrite).CreateTextLayout(
+                        units.as_ptr(),
+                        units.len() as u32,
+                        format,
+                        max_w,
+                        self.cell_h * 1.5,
+                        &mut layout,
+                    )
+                };
+                if hr < 0 || layout.is_null() {
+                    return;
+                }
+                while self.layout_order.len() >= LAYOUT_CACHE_CAPACITY {
+                    let Some(old) = self.layout_order.pop_front() else {
+                        break;
+                    };
+                    if let Some(old_layout) = self.layout_cache.remove(&old) {
+                        unsafe { release(old_layout) };
+                    }
+                }
+                self.layout_order.push_back(key.clone());
+                self.layout_cache.insert(key, layout);
+                layout
+            }
+        };
         // CJK/emoji layouts contain one double-width character. Keep its
         // requested height, centre it in two cells, and compress only when its
         // natural advance would overlap the next character.
@@ -882,7 +1092,6 @@ impl Gui {
                 (*self.rt).SetTransform(&previous);
             }
         }
-        unsafe { release(layout) };
     }
 
     fn draw_cursor(&mut self, row: usize, col: usize, cell: Option<(char, Style)>) {
@@ -943,20 +1152,11 @@ impl Gui {
                 }
             }
         }
-        let _ = fg;
     }
 
     fn cursor_colors(&self) -> ((u8, u8, u8), (u8, u8, u8)) {
-        let normal = self.tui.session.editor.syntax_highlight("Normal");
+        let (normal_fg, normal_bg) = self.normal_colors();
         let cursor = self.tui.session.editor.syntax_highlight("Cursor");
-        let normal_fg = normal
-            .and_then(|attr| attr.fg)
-            .map(hl_rgb)
-            .unwrap_or(DEFAULT_FG);
-        let normal_bg = normal
-            .and_then(|attr| attr.bg)
-            .map(hl_rgb)
-            .unwrap_or(DEFAULT_BG);
         let (mut fg, mut bg) = if let Some(attr) = cursor {
             (
                 attr.fg.map(hl_rgb).unwrap_or(normal_bg),
@@ -969,6 +1169,39 @@ impl Gui {
             std::mem::swap(&mut fg, &mut bg);
         }
         (fg, bg)
+    }
+
+    /// The resolved `Normal` foreground/background, falling back to the GUI
+    /// defaults when no colorscheme defines them.
+    fn normal_colors(&self) -> ((u8, u8, u8), (u8, u8, u8)) {
+        let normal = self.tui.session.editor.syntax_highlight("Normal");
+        (
+            normal
+                .and_then(|attr| attr.fg)
+                .map(hl_rgb)
+                .unwrap_or(DEFAULT_FG),
+            normal
+                .and_then(|attr| attr.bg)
+                .map(hl_rgb)
+                .unwrap_or(DEFAULT_BG),
+        )
+    }
+
+    /// Mirror the buffer name, modified flag and mode into the window title,
+    /// only calling `SetWindowTextW` when the text actually changes.
+    fn update_title(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let ed = &self.tui.session.editor;
+        let buffer = ed.current_buffer();
+        let desired = window_title(&buffer.display_name(), buffer.is_changed(), ed.mode);
+        if desired == self.last_title {
+            return;
+        }
+        let text = wide(&desired);
+        unsafe { SetWindowTextW(self.hwnd, text.as_ptr()) };
+        self.last_title = desired;
     }
 
     fn brush(&mut self, rgb: (u8, u8, u8)) -> *mut ID2D1SolidColorBrush {
@@ -1050,7 +1283,7 @@ impl Gui {
     fn ime_logfont(&self) -> LOGFONTW {
         let font = parse_font(&self.font_spec);
         let mut lf: LOGFONTW = unsafe { zeroed() };
-        lf.lfHeight = -((font.points * (96.0 / 72.0) * self.scale).round() as i32);
+        lf.lfHeight = -(points_to_px(font.points, self.dpi).round() as i32);
         lf.lfWeight = font.weight as i32;
         lf.lfItalic = u8::from(font.italic);
         for (slot, ch) in lf
@@ -1065,6 +1298,8 @@ impl Gui {
 
     fn on_ime_start(&mut self) {
         self.update_ime_window();
+        self.ime_anchor = Some((self.cursor_px.0 as i32, self.cursor_px.1 as i32));
+        self.ime_dirty = false;
         unsafe { InvalidateRect(self.hwnd, null(), 0) };
     }
 
@@ -1114,30 +1349,26 @@ impl Gui {
         if text == self.last_clipboard_text {
             return;
         }
-        let register = if text.ends_with('\n') {
-            Register::linewise(text.clone())
-        } else {
-            Register {
-                text: text.clone(),
-                reg_type: RegType::CharWise,
-            }
-        };
+        let register = register_from_clipboard_text(text.clone());
         self.tui.session.editor.registers.put('*', register);
         self.last_clipboard_text = text;
     }
 
     fn sync_clipboard_from_register(&mut self) {
-        let text = self
+        // Compare by reference first: a yanked register can be large, and this
+        // runs after every key, so only allocate when the clipboard must change.
+        let current = self
             .tui
             .session
             .editor
             .registers
             .get('*')
-            .map(|register| register.text.clone())
-            .unwrap_or_default();
-        if text == self.last_clipboard_text {
+            .map(|register| register.text.as_str())
+            .unwrap_or("");
+        if current == self.last_clipboard_text {
             return;
         }
+        let text = current.to_string();
         if write_clipboard_text(self.hwnd, &text) {
             self.last_clipboard_text = text;
             self.last_clipboard_seq = unsafe { GetClipboardSequenceNumber() };
@@ -1192,13 +1423,35 @@ impl Gui {
         unsafe { InvalidateRect(self.hwnd, null(), 0) };
     }
 
+    /// Save every modified buffer and quit, for the "Yes" answer of the close
+    /// prompt. `:wqall` writes all changed buffers and reports E32 without
+    /// quitting when one has no file name, so an unnamed buffer cannot be lost.
+    fn save_all_and_quit(&mut self) -> bool {
+        let outcome = self.tui.session.ex("wqall");
+        self.tui.collect_messages();
+        match outcome {
+            Ok(rvim_ex::ExOutcome::QuitAll { exit_code, .. }) => {
+                self.tui.quit = true;
+                self.tui.exit_code = exit_code;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn feed(&mut self, key: Key) {
         self.scroll_activity = Instant::now();
         self.sync_register_from_clipboard();
         self.blink_on = true;
         self.blink_initial = true;
         self.last_blink = Instant::now();
-        let _ = self.tui.feed_key(key);
+        // Match the TUI loop: a key that fails (E37 from `:q`, a motion error,
+        // ...) must report its message on the command line instead of being
+        // dropped.
+        if let Err(error) = self.tui.feed_key(key) {
+            self.tui.session.record_error(error.to_string());
+        }
+        self.tui.collect_messages();
         self.sync_clipboard_from_register();
         if self.tui.quit {
             unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
@@ -1208,34 +1461,59 @@ impl Gui {
     }
 
     fn on_key(&mut self, vk: u32) {
+        self.syschar_emitted = None;
+        let mods = current_modifiers();
+        // AltGr (Ctrl+Alt) and genuine Alt never produce plain VK keys; their
+        // characters arrive through WM_SYSCHAR / WM_CHAR.
+        if mods.alt {
+            return;
+        }
         if vk == VK_INSERT as u32 {
-            let ctrl = unsafe { GetKeyState(VK_CONTROL) as u16 & 0x8000 != 0 };
-            let shift = unsafe { GetKeyState(VK_SHIFT) as u16 & 0x8000 != 0 };
-            if shift {
+            if mods.shift {
                 self.paste_clipboard();
                 return;
             }
-            if ctrl {
+            if mods.ctrl {
                 self.copy_to_clipboard();
                 return;
             }
         }
-        if let Some(key) = translate_vkey(vk) {
+        if let Some(key) = translate_vkey(vk, mods) {
             self.feed(key);
         }
     }
 
     fn on_char(&mut self, code: u32) {
-        let ctrl = unsafe { GetKeyState(VK_CONTROL) as u16 & 0x8000 != 0 };
-        let alt = unsafe { GetKeyState(VK_MENU) as u16 & 0x8000 != 0 };
-        if ctrl || alt {
+        let mods = current_modifiers();
+        // WM_SYSCHAR already delivered this character (AltGr or Alt meta): drop
+        // the duplicate WM_CHAR the same key press may also produce.
+        if self.syschar_emitted.take() == Some(code) {
             self.pending_surrogate = None;
             return;
         }
-        if let Some(ch) = decode_char(&mut self.pending_surrogate, code) {
-            if ch >= ' ' && ch != '\u{7f}' {
-                self.feed(Key::Char(ch));
+        match char_action(code, mods) {
+            CharAction::Feed(key) => {
+                self.pending_surrogate = None;
+                self.feed(key);
             }
+            CharAction::Ignore => self.pending_surrogate = None,
+            CharAction::Text => {
+                if let Some(ch) = decode_char(&mut self.pending_surrogate, code) {
+                    if ch >= ' ' && ch != '\u{7f}' {
+                        self.feed(Key::Char(ch));
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_sys_char(&mut self, code: u32) {
+        self.pending_surrogate = None;
+        if let SysCharAction::Feed(key) = syschar_action(code, current_modifiers()) {
+            // Remember the code so a duplicate WM_CHAR from the same key press
+            // is ignored in `on_char`.
+            self.syschar_emitted = Some(code);
+            self.feed(key);
         }
     }
 
@@ -1263,6 +1541,9 @@ impl Gui {
     }
 
     fn on_timer(&mut self) {
+        // The 100 ms timer only advances the cursor blink while focused and
+        // pumps m7 work. Invalidate only when one of those actually changed
+        // something; an idle window must not repaint ten times a second.
         let interval = if self.blink_initial {
             700
         } else if self.blink_on {
@@ -1270,19 +1551,21 @@ impl Gui {
         } else {
             400
         };
-        if self.last_blink.elapsed() >= Duration::from_millis(interval) {
+        let mut blink_changed = false;
+        if self.focused && self.last_blink.elapsed() >= Duration::from_millis(interval) {
             self.blink_on = !self.blink_on;
             self.blink_initial = false;
             self.last_blink = Instant::now();
+            blink_changed = true;
         }
-        rvim_ex::m7::pump(
+        let pumped = rvim_ex::m7::pump(
             &mut self.tui.session.editor,
             &mut self.tui.session.viml.env,
             &mut self.tui.session.viml.state,
         );
         if self.tui.quit {
             unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
-        } else {
+        } else if blink_changed || pumped {
             unsafe { InvalidateRect(self.hwnd, null(), 0) };
         }
     }
@@ -1315,7 +1598,10 @@ pub fn run(session: Session) -> (Session, i32) {
         let mut rect = zeroed();
         GetClientRect(hwnd, &mut rect);
         gui.on_size(rect.right - rect.left, rect.bottom - rect.top);
-        ShowWindow(hwnd, SW_SHOW);
+        // Restore the size/position/maximized state saved by the previous
+        // session before the window is first shown.
+        let maximized = apply_saved_geometry(hwnd);
+        ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
         UpdateWindow(hwnd);
         SetTimer(hwnd, 1, 100, None);
         if let Ok(value) = std::env::var("RVIM_GUI_AUTOCLOSE_MS") {
@@ -1342,10 +1628,14 @@ pub fn run(session: Session) -> (Session, i32) {
 #[allow(clippy::manual_dangling_ptr)]
 unsafe fn create_window(gui: *mut Gui) -> HWND {
     let instance = GetModuleHandleW(null());
+    // The class name must outlive every window of the class and the class
+    // registration itself, so it is leaked once per process. The initial title
+    // is copied by CreateWindowExW and replaced by `update_title`.
     let class = Box::leak(wide("RustVimGui").into_boxed_slice());
-    let title = Box::leak(wide("RustVim").into_boxed_slice());
+    let title = wide("RustVim");
     let mut wc: WNDCLASSW = zeroed();
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    // CS_DBLCLKS: WM_LBUTTONDBLCLK is needed for double-click word selection.
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = Some(wndproc);
     wc.hInstance = instance;
     wc.hIcon = LoadIconW(instance, 1 as *const u16);
@@ -1358,7 +1648,9 @@ unsafe fn create_window(gui: *mut Gui) -> HWND {
         0,
         class.as_ptr(),
         title.as_ptr(),
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        // Shown after the saved geometry is applied (see `run`), so the window
+        // does not flash at the default size first.
+        WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         1100,
@@ -1372,6 +1664,170 @@ unsafe fn create_window(gui: *mut Gui) -> HWND {
 
 fn scrollbar_owns_cursor(hit_test: isize, hovering: bool, dragging: bool) -> bool {
     hit_test == HTCLIENT && (hovering || dragging)
+}
+
+/// Restored window placement: the normal (non-maximized) rectangle plus whether
+/// the window was maximized. Persisted so the GUI reopens where it was left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowGeometry {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    maximized: bool,
+}
+
+const MIN_WINDOW_WIDTH: i32 = 400;
+const MIN_WINDOW_HEIGHT: i32 = 300;
+const MAX_WINDOW_WIDTH: i32 = 12000;
+const MAX_WINDOW_HEIGHT: i32 = 12000;
+/// WINDOWPLACEMENT flag: a minimized window restores to maximized.
+const WPF_RESTORETOMAXIMIZED: u32 = 0x0002;
+
+fn geometry_is_plausible(geometry: &WindowGeometry) -> bool {
+    (MIN_WINDOW_WIDTH..=MAX_WINDOW_WIDTH).contains(&geometry.width)
+        && (MIN_WINDOW_HEIGHT..=MAX_WINDOW_HEIGHT).contains(&geometry.height)
+        && geometry.left.abs() < 32_000
+        && geometry.top.abs() < 32_000
+}
+
+fn format_window_geometry(geometry: &WindowGeometry) -> String {
+    format!(
+        "{} {} {} {} {}",
+        geometry.left,
+        geometry.top,
+        geometry.width,
+        geometry.height,
+        u8::from(geometry.maximized)
+    )
+}
+
+/// Parse the saved geometry. Malformed, truncated or implausible content is
+/// ignored so a corrupt state file can never leave the window unusable.
+fn parse_window_geometry(text: &str) -> Option<WindowGeometry> {
+    let mut parts = text.split_whitespace();
+    let left = parts.next()?.parse().ok()?;
+    let top = parts.next()?.parse().ok()?;
+    let width = parts.next()?.parse().ok()?;
+    let height = parts.next()?.parse().ok()?;
+    let maximized = match parts.next()? {
+        "1" | "true" => true,
+        "0" | "false" => false,
+        _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    let geometry = WindowGeometry {
+        left,
+        top,
+        width,
+        height,
+        maximized,
+    };
+    geometry_is_plausible(&geometry).then_some(geometry)
+}
+
+/// Per-user state file for the window placement.
+fn window_state_path() -> Option<std::path::PathBuf> {
+    // Explicit override for tests and portable setups.
+    if let Some(path) = std::env::var_os("RVIM_GUI_STATE") {
+        return Some(std::path::PathBuf::from(path));
+    }
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        std::path::PathBuf::from(base)
+            .join("RustVim")
+            .join("window-state.txt"),
+    )
+}
+
+fn load_window_geometry() -> Option<WindowGeometry> {
+    let path = window_state_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let geometry = parse_window_geometry(&text)?;
+    // Reject a saved position that no current monitor can show (for example
+    // after unplugging the display it was on).
+    let rect = RECT {
+        left: geometry.left,
+        top: geometry.top,
+        right: geometry.left + geometry.width,
+        bottom: geometry.top + geometry.height,
+    };
+    let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) };
+    if monitor.is_null() {
+        log("window state: saved rectangle is not on any monitor; using the default size");
+        return None;
+    }
+    Some(geometry)
+}
+
+/// Apply the saved geometry to the still-hidden window. Returns true when the
+/// saved state was maximized, so the caller shows it maximized.
+unsafe fn apply_saved_geometry(hwnd: HWND) -> bool {
+    let Some(geometry) = load_window_geometry() else {
+        return false;
+    };
+    let mut placement: WINDOWPLACEMENT = zeroed();
+    placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    if GetWindowPlacement(hwnd, &mut placement) == 0 {
+        return false;
+    }
+    placement.showCmd = SW_SHOWNORMAL as u32;
+    placement.rcNormalPosition = RECT {
+        left: geometry.left,
+        top: geometry.top,
+        right: geometry.left + geometry.width,
+        bottom: geometry.top + geometry.height,
+    };
+    if SetWindowPlacement(hwnd, &placement) == 0 {
+        log("window state: SetWindowPlacement failed");
+        return false;
+    }
+    log(&format!(
+        "window state restored: {}",
+        format_window_geometry(&geometry)
+    ));
+    geometry.maximized
+}
+
+unsafe fn save_window_geometry(hwnd: HWND) {
+    let Some(path) = window_state_path() else {
+        log("window state: LOCALAPPDATA is not set");
+        return;
+    };
+    let mut placement: WINDOWPLACEMENT = zeroed();
+    placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    if GetWindowPlacement(hwnd, &mut placement) == 0 {
+        log("window state: GetWindowPlacement failed");
+        return;
+    }
+    let rect = placement.rcNormalPosition;
+    let geometry = WindowGeometry {
+        left: rect.left,
+        top: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+        maximized: placement.showCmd == SW_SHOWMAXIMIZED as u32
+            || placement.flags & WPF_RESTORETOMAXIMIZED != 0,
+    };
+    if !geometry_is_plausible(&geometry) {
+        log(&format!(
+            "window state: ignoring implausible placement left={} top={} right={} bottom={} showCmd={} flags={}",
+            rect.left, rect.top, rect.right, rect.bottom, placement.showCmd, placement.flags
+        ));
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::write(&path, format_window_geometry(&geometry)) {
+        Ok(()) => log(&format!(
+            "window state saved: {}",
+            format_window_geometry(&geometry)
+        )),
+        Err(error) => log(&format!("window state: cannot write {path:?}: {error}")),
+    }
 }
 
 unsafe extern "system" fn wndproc(
@@ -1404,9 +1860,41 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_ERASEBKGND => 1,
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
+        WM_KEYDOWN => {
             (*gui).on_key(wparam as u32);
             0
+        }
+        WM_SYSKEYDOWN => {
+            (*gui).syschar_emitted = None;
+            let mods = current_modifiers();
+            if mods.alt && mods.ctrl {
+                // AltGr: the produced character arrives through WM_SYSCHAR /
+                // WM_CHAR; the Ctrl+Alt state must not synthesise a Ctrl key.
+                0
+            } else if mods.alt {
+                // Genuine Alt: Alt+F4 closes and Alt+Space opens the system
+                // menu, so let Windows implement those; other Alt keys produce
+                // their Meta character through WM_SYSCHAR.
+                if matches!(wparam as i32, VK_F4 | VK_SPACE) {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                } else {
+                    0
+                }
+            } else {
+                (*gui).on_key(wparam as u32);
+                0
+            }
+        }
+        WM_SYSCHAR => {
+            let mods = current_modifiers();
+            if mods.alt && !mods.ctrl && wparam as u32 == u32::from(b' ') {
+                // Alt+Space opens the system menu through DefWindowProc; it is
+                // not a Meta-Space key.
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            } else {
+                (*gui).on_sys_char(wparam as u32);
+                0
+            }
         }
         WM_CHAR => {
             (*gui).on_char(wparam as u32);
@@ -1472,29 +1960,35 @@ unsafe extern "system" fn wndproc(
         WM_LBUTTONDOWN => {
             let x = (lparam as u16 as i16) as f32;
             let y = ((lparam as usize >> 16) as u16 as i16) as f32;
-            if (*gui).on_scrollbar_down(x, y) {
-                0
-            } else {
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
+            (*gui).on_lbutton_down(x, y, false);
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam as u16 as i16) as f32;
+            let y = ((lparam as usize >> 16) as u16 as i16) as f32;
+            (*gui).on_lbutton_down(x, y, true);
+            0
         }
         WM_LBUTTONUP => {
-            if (*gui).scroll_drag.is_some() {
-                (*gui).cancel_scroll_drag();
-                (*gui).scroll_activity = Instant::now();
-                InvalidateRect(hwnd, null(), 0);
-                0
-            } else {
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
+            let x = (lparam as u16 as i16) as f32;
+            let y = ((lparam as usize >> 16) as u16 as i16) as f32;
+            (*gui).on_lbutton_up(x, y);
+            0
+        }
+        WM_MBUTTONDOWN => {
+            let x = (lparam as u16 as i16) as f32;
+            let y = ((lparam as usize >> 16) as u16 as i16) as f32;
+            (*gui).on_mbutton_down(x, y);
+            0
         }
         WM_CAPTURECHANGED => {
             (*gui).scroll_drag = None;
+            (*gui).drag_selecting = false;
             InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_CANCELMODE => {
-            (*gui).cancel_scroll_drag();
+            (*gui).cancel_pointer_drag();
             InvalidateRect(hwnd, null(), 0);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -1532,13 +2026,19 @@ unsafe extern "system" fn wndproc(
             (*gui).blink_on = true;
             (*gui).blink_initial = true;
             (*gui).last_blink = Instant::now();
+            (*gui).ime_dirty = true;
+            // Another application may have replaced the clipboard while we were
+            // unfocused; sync once here instead of relying on every key press.
+            (*gui).sync_register_from_clipboard();
             InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_KILLFOCUS => {
             (*gui).pending_surrogate = None;
-            (*gui).cancel_scroll_drag();
+            (*gui).syschar_emitted = None;
+            (*gui).cancel_pointer_drag();
             (*gui).focused = false;
+            (*gui).ime_anchor = None;
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -1560,20 +2060,63 @@ unsafe extern "system" fn wndproc(
             let new_dpi = (wparam & 0xffff) as u32;
             (*gui).update_metrics_at(new_dpi);
             (*gui).resize_target();
+            (*gui).ime_dirty = true;
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_QUERYENDSESSION => {
+            // Logoff/shutdown must not discard modified buffers silently. Ask
+            // the same Save/Discard/Cancel question as the close button and
+            // allow the session to end only when the user resolved it.
+            let modified = any_modified(&(*gui).tui.session.editor);
+            let mut allow = 1;
+            if !(*gui).tui.quit && modified {
+                match prompt_close(hwnd, gui) {
+                    CloseAction::Save => {
+                        allow = if (*gui).save_all_and_quit() { 1 } else { 0 };
+                    }
+                    CloseAction::Discard => {
+                        (*gui).tui.quit = true;
+                        (*gui).tui.exit_code = 0;
+                    }
+                    CloseAction::Cancel => allow = 0,
+                }
+            }
+            allow
+        }
         WM_CLOSE => {
-            if (*gui).tui.quit || !(*gui).tui.session.editor.current_buffer().is_changed() {
+            // Check every buffer, like :qall: a modified hidden buffer, another
+            // tab, or a background split must not be discarded by the X button.
+            let modified = any_modified(&(*gui).tui.session.editor);
+            if !close_needs_prompt((*gui).tui.quit, modified) {
                 DestroyWindow(hwnd);
             } else {
-                (*gui).tui.message =
-                    "E37: No write since last change (add ! to override)".to_string();
-                InvalidateRect(hwnd, null(), 0);
+                match prompt_close(hwnd, gui) {
+                    CloseAction::Save => {
+                        if (*gui).save_all_and_quit() {
+                            DestroyWindow(hwnd);
+                        } else {
+                            InvalidateRect(hwnd, null(), 0);
+                        }
+                    }
+                    CloseAction::Discard => {
+                        (*gui).tui.quit = true;
+                        (*gui).tui.exit_code = 0;
+                        DestroyWindow(hwnd);
+                    }
+                    CloseAction::Cancel => {
+                        (*gui).tui.message =
+                            "E37: No write since last change (add ! to override)".to_string();
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                }
             }
             0
         }
         WM_DESTROY => {
+            // The window is still valid here, so save its placement for the
+            // next session before it is destroyed.
+            save_window_geometry(hwnd);
             KillTimer(hwnd, 1);
             PostQuitMessage(0);
             0
@@ -1588,7 +2131,7 @@ unsafe extern "system" fn wndproc(
 
 fn make_formats(
     dwrite: *mut IDWriteFactory,
-    scale: f32,
+    dpi: u32,
     spec: &FontSpec,
 ) -> Result<Vec<*mut IDWriteTextFormat>, String> {
     // ChooseFont returns a GDI face name (e.g. "Maple Mono NF CN Light").
@@ -1597,7 +2140,7 @@ fn make_formats(
     let family = resolve_font_family(dwrite, spec).unwrap_or_else(|| spec.family.clone());
     let font = wide(&family);
     let locale = wide("en-us");
-    let size = spec.points * (96.0 / 72.0) * scale;
+    let size = points_to_px(spec.points, dpi);
     let base_style = if spec.italic {
         DWRITE_FONT_STYLE_ITALIC
     } else {
@@ -1900,11 +2443,20 @@ fn font_string(family: &str, points: f32, weight: i32, italic: bool) -> String {
     spec
 }
 
+/// Native ChooseFont dialog used by `:set guifont` / `:set guifontwide`. `wide`
+/// is reserved for a future distinct wide-font dialog; the same dialog currently
+/// edits both options, so the initial selection comes from `current` alone.
 fn choose_font(current: &str, _wide: bool) -> Option<String> {
     let font = parse_font(current);
     let points = font.points;
+    let hwnd = DIALOG_OWNER.load(Ordering::Relaxed) as HWND;
+    let dpi = if hwnd.is_null() {
+        96
+    } else {
+        unsafe { GetDpiForWindow(hwnd) }.max(96)
+    };
     let mut lf: LOGFONTW = unsafe { zeroed() };
-    lf.lfHeight = -((points * 96.0 / 72.0).round() as i32);
+    lf.lfHeight = -(points_to_px(points, dpi).round() as i32);
     lf.lfWeight = font.weight as i32;
     lf.lfItalic = u8::from(font.italic);
     let face: Vec<u16> = font.family.encode_utf16().take(31).collect();
@@ -1913,7 +2465,7 @@ fn choose_font(current: &str, _wide: bool) -> Option<String> {
     }
     let mut cf: CHOOSEFONTW = unsafe { zeroed() };
     cf.lStructSize = std::mem::size_of::<CHOOSEFONTW>() as u32;
-    cf.hwndOwner = DIALOG_OWNER.load(Ordering::Relaxed) as HWND;
+    cf.hwndOwner = hwnd;
     cf.lpLogFont = &mut lf;
     cf.iPointSize = (points * 10.0) as i32;
     cf.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_EFFECTS;
@@ -2078,15 +2630,107 @@ fn decode_char(pending: &mut Option<u16>, code: u32) -> Option<char> {
     char::from_u32(code)
 }
 
-fn translate_vkey(vk: u32) -> Option<Key> {
-    let vk = vk as i32;
-    let ctrl = unsafe { GetKeyState(VK_CONTROL) as u16 & 0x8000 != 0 };
-    let shift = unsafe { GetKeyState(VK_SHIFT) as u16 & 0x8000 != 0 };
-    if ctrl {
-        if (0x41..=0x5A).contains(&vk) {
-            let ch = char::from_u32(vk as u32)?;
-            return Some(Key::Special(format!("C-{ch}")));
+/// Keyboard modifiers at the time a message is dispatched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Modifiers {
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+}
+
+fn current_modifiers() -> Modifiers {
+    unsafe {
+        Modifiers {
+            ctrl: GetKeyState(VK_CONTROL) as u16 & 0x8000 != 0,
+            shift: GetKeyState(VK_SHIFT) as u16 & 0x8000 != 0,
+            alt: GetKeyState(VK_MENU) as u16 & 0x8000 != 0,
         }
+    }
+}
+
+/// What a `WM_CHAR` code means under the current modifiers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CharAction {
+    /// Feed this decoded key.
+    Feed(Key),
+    /// A plain printable character: decode the UTF-16 unit (surrogate pairs)
+    /// and feed it when printable.
+    Text,
+    /// Nothing to feed (a duplicate of a delivered `WM_SYSCHAR`, or a modifier
+    /// combination whose key is handled elsewhere).
+    Ignore,
+}
+
+/// Translate a `WM_CHAR` code. With Ctrl held, the C0 control code is mapped
+/// exactly like the terminal decoder (`Ctrl+[` -> ESC, `Ctrl+\ ] ^ _` ->
+/// `C-\, C-], C-^, C-_`, `Ctrl+letter` -> `C-A..C-Z`, `Ctrl+@` -> `C-@`),
+/// which follows the keyboard layout. Ctrl+Alt is AltGr and commits the
+/// produced character; a genuine Alt commits nothing here because its Meta key
+/// arrives through `WM_SYSCHAR`.
+fn char_action(code: u32, mods: Modifiers) -> CharAction {
+    if mods.alt && mods.ctrl {
+        return match char::from_u32(code) {
+            Some(ch) if ch >= ' ' && ch != '\u{7f}' => CharAction::Feed(Key::Char(ch)),
+            _ => CharAction::Ignore,
+        };
+    }
+    if mods.alt {
+        return CharAction::Ignore;
+    }
+    if mods.ctrl {
+        return match u8::try_from(code) {
+            Ok(byte) => rvim_term::key::control_key(byte)
+                .map(CharAction::Feed)
+                .unwrap_or(CharAction::Ignore),
+            Err(_) => CharAction::Ignore,
+        };
+    }
+    CharAction::Text
+}
+
+/// What a `WM_SYSCHAR` (Alt held) produces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SysCharAction {
+    Feed(Key),
+    Ignore,
+}
+
+/// Meta key name (`M-X`, matching `keynames` which upper-cases the base).
+fn meta_key(ch: char) -> Key {
+    Key::Special(format!("M-{}", ch.to_ascii_uppercase()))
+}
+
+/// Distinguish AltGr from a genuine Alt for an Alt-modified character: Ctrl+Alt
+/// is AltGr and commits the produced character, while Alt alone produces a
+/// Meta (`<M-x>`) key.
+fn syschar_action(code: u32, mods: Modifiers) -> SysCharAction {
+    let Some(ch) = char::from_u32(code) else {
+        return SysCharAction::Ignore;
+    };
+    if ch < ' ' || ch == '\u{7f}' {
+        return SysCharAction::Ignore;
+    }
+    if mods.alt && mods.ctrl {
+        return SysCharAction::Feed(Key::Char(ch));
+    }
+    if mods.alt {
+        return SysCharAction::Feed(meta_key(ch));
+    }
+    SysCharAction::Ignore
+}
+
+/// Translate a non-character virtual key. Character keys (letters, punctuation
+/// with Ctrl, AltGr and Alt combinations) come through `WM_CHAR`/`WM_SYSCHAR`;
+/// this table covers navigation/function keys and Shift combinations.
+fn translate_vkey(vk: u32, mods: Modifiers) -> Option<Key> {
+    let vk = vk as i32;
+    // AltGr and genuine Alt never produce a plain VK key here.
+    if mods.alt {
+        return None;
+    }
+    if mods.ctrl {
+        // Ctrl+letter and Ctrl+punctuation arrive as control codes in WM_CHAR;
+        // only keys that generate no WM_CHAR need the VK table.
         let name = match vk {
             VK_LEFT => "LEFT",
             VK_RIGHT => "RIGHT",
@@ -2097,12 +2741,11 @@ fn translate_vkey(vk: u32) -> Option<Key> {
             VK_PRIOR => "PAGEUP",
             VK_NEXT => "PAGEDOWN",
             VK_SPACE => "SPACE",
-            VK_OEM_6 => "]",
             _ => return None,
         };
         return Some(Key::Special(format!("C-{name}")));
     }
-    let prefix = if shift { "S-" } else { "" };
+    let prefix = if mods.shift { "S-" } else { "" };
     let name = match vk {
         VK_BACK => "BS",
         VK_RETURN => "CR",
@@ -2133,6 +2776,80 @@ fn translate_vkey(vk: u32) -> Option<Key> {
         _ => return None,
     };
     Some(Key::Special(format!("{prefix}{name}")))
+}
+
+/// Register value for clipboard text: a trailing newline makes it linewise,
+/// matching Vim's `*`/`+` register.
+fn register_from_clipboard_text(text: String) -> Register {
+    if text.ends_with('\n') {
+        Register::linewise(text)
+    } else {
+        Register {
+            text,
+            reg_type: RegType::CharWise,
+        }
+    }
+}
+
+/// Window title: buffer name, modified marker and current mode.
+fn window_title(name: &str, modified: bool, mode: Mode) -> String {
+    let marker = if modified { " [+]" } else { "" };
+    format!("{name}{marker} - {} - RustVim", mode.vim_name())
+}
+
+/// The same guard as `:qall`: any changed buffer in any tab or hidden blocks a
+/// plain close, not just the current one.
+fn any_modified(ed: &Editor) -> bool {
+    ed.all_buffers().iter().any(|b| b.is_changed())
+}
+
+fn close_needs_prompt(quit: bool, modified: bool) -> bool {
+    !quit && modified
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    Save,
+    Discard,
+    Cancel,
+}
+
+fn close_action(choice: i32) -> CloseAction {
+    match choice {
+        IDYES => CloseAction::Save,
+        IDNO => CloseAction::Discard,
+        _ => CloseAction::Cancel,
+    }
+}
+
+/// Ask Save / Don't save / Cancel before a close or logoff that would discard
+/// modified buffers. Lists the buffers so the user knows what is at stake.
+unsafe fn prompt_close(hwnd: HWND, gui: *mut Gui) -> CloseAction {
+    let ed = &(*gui).tui.session.editor;
+    let names: Vec<String> = ed
+        .all_buffers()
+        .iter()
+        .filter(|b| b.is_changed())
+        .map(|b| b.display_name())
+        .collect();
+    let mut message = String::from("Save changes before closing?\n\n");
+    for name in &names {
+        message.push_str("  * ");
+        message.push_str(name);
+        message.push('\n');
+    }
+    message.push_str(
+        "\nYes: save all modified buffers and quit\nNo: discard changes and quit\nCancel: keep editing",
+    );
+    let text = wide(&message);
+    let title = wide("RustVim");
+    let choice = MessageBoxW(
+        hwnd,
+        text.as_ptr(),
+        title.as_ptr(),
+        MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON1,
+    );
+    close_action(choice)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -2467,7 +3184,7 @@ mod tests {
             Err((_, message)) => panic!("{message}"),
         };
         let canonical =
-            make_formats(gui.dwrite, 1.0, &parse_font("Maple_Mono_NF_CN:h12:W300")).unwrap();
+            make_formats(gui.dwrite, 96, &parse_font("Maple_Mono_NF_CN:h12:W300")).unwrap();
         let face = font_face_from_format(canonical[0]);
         if face.is_null() {
             for format in canonical {
@@ -2660,5 +3377,333 @@ mod tests {
         assert!(is_wide_char('한'));
         assert!(!is_wide_char('A'));
         assert_eq!(rvim_term::char_width('😀'), 2);
+    }
+
+    #[test]
+    fn close_prompt_checks_every_modified_buffer_not_just_the_current_one() {
+        // The X button must use the :qall guard, not current_buffer() alone.
+        let dir = std::env::temp_dir().join(format!("rvim_gui_close_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)
+            .unwrap_or_else(|error| panic!("cannot create {dir:?}: {error}"));
+        let file = dir.join("background.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        let mut session = Session::new();
+        session.ex("set hidden").unwrap();
+        session.ex(&format!("edit {}", file.display())).unwrap();
+        session.editor.set_line_text(0, "changed".into()).unwrap();
+        session.ex("enew").unwrap();
+        // The current buffer is clean, but a background buffer is modified.
+        assert!(!session.editor.current_buffer().is_changed());
+        assert!(any_modified(&session.editor));
+        assert!(close_needs_prompt(false, any_modified(&session.editor)));
+        // A session already quitting (":qall", "q!") closes without prompting.
+        assert!(!close_needs_prompt(true, true));
+        assert!(!close_needs_prompt(false, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_dialog_actions_map_yes_no_cancel() {
+        assert_eq!(close_action(IDYES), CloseAction::Save);
+        assert_eq!(close_action(IDNO), CloseAction::Discard);
+        assert_eq!(close_action(IDCANCEL), CloseAction::Cancel);
+        // A closed dialog or an unexpected value keeps editing.
+        assert_eq!(close_action(0), CloseAction::Cancel);
+    }
+
+    #[test]
+    fn ctrl_punctuation_reaches_the_same_keys_as_the_terminal() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            char_action(0x1b, ctrl),
+            CharAction::Feed(Key::Special("ESC".into()))
+        );
+        assert_eq!(
+            char_action(0x1c, ctrl),
+            CharAction::Feed(Key::Special("C-\\".into()))
+        );
+        assert_eq!(
+            char_action(0x1d, ctrl),
+            CharAction::Feed(Key::Special("C-]".into()))
+        );
+        assert_eq!(
+            char_action(0x1e, ctrl),
+            CharAction::Feed(Key::Special("C-^".into()))
+        );
+        assert_eq!(
+            char_action(0x1f, ctrl),
+            CharAction::Feed(Key::Special("C-_".into()))
+        );
+        assert_eq!(
+            char_action(0x00, ctrl),
+            CharAction::Feed(Key::Special("C-@".into()))
+        );
+        assert_eq!(
+            char_action(0x01, ctrl),
+            CharAction::Feed(Key::Special("C-A".into()))
+        );
+        // Ctrl+Space comes from VK_SPACE, not from a printable WM_CHAR.
+        assert_eq!(char_action(0x20, ctrl), CharAction::Ignore);
+        assert_eq!(char_action(0x61, Modifiers::default()), CharAction::Text);
+    }
+
+    #[test]
+    fn alt_and_altgr_are_distinguished() {
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        let altgr = Modifiers {
+            alt: true,
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        // Genuine Alt produces a Meta key with the upper-cased base name.
+        assert_eq!(
+            syschar_action('a' as u32, alt),
+            SysCharAction::Feed(Key::Special("M-A".into()))
+        );
+        assert_eq!(
+            syschar_action('.' as u32, alt),
+            SysCharAction::Feed(Key::Special("M-.".into()))
+        );
+        // AltGr commits the produced character.
+        assert_eq!(
+            syschar_action('@' as u32, altgr),
+            SysCharAction::Feed(Key::Char('@'))
+        );
+        assert_eq!(
+            char_action('@' as u32, altgr),
+            CharAction::Feed(Key::Char('@'))
+        );
+        // Alt with a control character is not Meta, and a genuine Alt WM_CHAR
+        // is dropped because WM_SYSCHAR already delivered the key.
+        assert_eq!(syschar_action(0x08, alt), SysCharAction::Ignore);
+        assert_eq!(char_action('a' as u32, alt), CharAction::Ignore);
+    }
+
+    #[test]
+    fn shift_tab_and_ctrl_navigation_come_from_the_vk_table() {
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            translate_vkey(VK_TAB as u32, Modifiers::default()),
+            Some(Key::Special("TAB".into()))
+        );
+        assert_eq!(
+            translate_vkey(VK_TAB as u32, shift),
+            Some(Key::Special("S-TAB".into()))
+        );
+        assert_eq!(
+            translate_vkey(
+                VK_LEFT as u32,
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                }
+            ),
+            Some(Key::Special("C-LEFT".into()))
+        );
+        // Ctrl+[ is a control character (WM_CHAR), no longer a VK mapping.
+        assert_eq!(
+            translate_vkey(
+                VK_OEM_4 as u32,
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                }
+            ),
+            None
+        );
+        // AltGr and Alt never produce plain VK keys.
+        assert_eq!(
+            translate_vkey(
+                'Q' as u32,
+                Modifiers {
+                    alt: true,
+                    ctrl: true,
+                    ..Modifiers::default()
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            translate_vkey(
+                VK_F4 as u32,
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn title_and_decorations_follow_state_and_scale() {
+        assert_eq!(
+            window_title("a.txt", false, Mode::Normal),
+            "a.txt - NORMAL - RustVim"
+        );
+        assert_eq!(
+            window_title("[No Name]", true, Mode::Insert),
+            "[No Name] [+] - INSERT - RustVim"
+        );
+        assert_eq!(points_to_px(12.0, 96), 16.0);
+        assert_eq!(points_to_px(12.0, 144), 24.0);
+        assert_eq!(underline_thickness(1.0), 1.0);
+        assert_eq!(underline_thickness(1.5), 2.0);
+        assert_eq!(underline_thickness(2.0), 2.0);
+    }
+
+    #[test]
+    fn ime_composition_font_follows_the_window_dpi() {
+        let mut session = Session::new();
+        session.ex("set guifont=Consolas:h12").unwrap();
+        let mut gui = match Gui::new(session) {
+            Ok(gui) => gui,
+            Err((_, message)) => panic!("{message}"),
+        };
+        gui.update_metrics_at(96);
+        assert_eq!(gui.ime_logfont().lfHeight, -16);
+        gui.update_metrics_at(144);
+        assert_eq!(gui.ime_logfont().lfHeight, -24);
+        gui.cleanup();
+    }
+
+    #[test]
+    fn clipboard_text_is_linewise_only_when_it_ends_with_a_newline() {
+        let lines = register_from_clipboard_text("a\nb\n".into());
+        assert_eq!(lines.reg_type, RegType::LineWise);
+        assert_eq!(lines.text, "a\nb\n");
+        let chars = register_from_clipboard_text("a\r\nb".into());
+        assert_eq!(chars.reg_type, RegType::CharWise);
+    }
+
+    #[test]
+    fn window_geometry_roundtrips_and_rejects_bad_state() {
+        let geometry = WindowGeometry {
+            left: -120,
+            top: 40,
+            width: 1280,
+            height: 800,
+            maximized: true,
+        };
+        let text = format_window_geometry(&geometry);
+        assert_eq!(text, "-120 40 1280 800 1");
+        assert_eq!(parse_window_geometry(&text), Some(geometry));
+        let restored = parse_window_geometry("100 200 900 600 0").unwrap();
+        assert!(!restored.maximized);
+        // Malformed, truncated, extra and implausible values are ignored.
+        assert_eq!(parse_window_geometry(""), None);
+        assert_eq!(parse_window_geometry("1 2 3"), None);
+        assert_eq!(parse_window_geometry("1 2 3 4 5 6"), None);
+        assert_eq!(parse_window_geometry("1 2 3 4 maybe"), None);
+        assert_eq!(parse_window_geometry("0 0 100 100 1"), None);
+        assert_eq!(parse_window_geometry("0 0 99999 800 1"), None);
+        assert_eq!(parse_window_geometry("0 0 1280 800"), None);
+    }
+
+    #[test]
+    fn mouse_wiring_maps_client_pixels_to_edits() {
+        let mut window = InputWindow::new();
+        window.0.cell_w = 9.0;
+        window.0.cell_h = 18.0;
+        window
+            .0
+            .tui
+            .session
+            .editor
+            .replace_lines(0, 1, vec!["alpha beta".into(), "second".into()])
+            .unwrap();
+        window.0.tui.session.editor.set_cursor(Pos::new(0, 0));
+        // Click the second cell of the second line ("e" in "second").
+        let x = 1.0 * 9.0 + 1.0;
+        let y = 1.0 * 18.0 + 1.0;
+        window.0.on_lbutton_down(x, y, false);
+        assert_eq!(window.0.tui.session.editor.cursor(), Pos::new(1, 1));
+        assert!(window.0.drag_selecting);
+        window.0.on_lbutton_up(x, y);
+        assert!(!window.0.drag_selecting);
+        // A double click on the first word selects it.
+        let x = 1.0 * 9.0 + 1.0;
+        let y = 1.0;
+        window.0.on_lbutton_down(x, y, true);
+        let editor = &window.0.tui.session.editor;
+        assert!(editor.mode.is_visual());
+        assert_eq!(
+            editor.visual.as_ref().map(|v| v.anchor),
+            Some(Pos::new(0, 0))
+        );
+        assert_eq!(editor.cursor(), Pos::new(0, 4));
+        window.0.on_lbutton_up(x, y);
+    }
+
+    #[test]
+    fn key_errors_reach_the_message_line() {
+        let mut window = InputWindow::new();
+        window
+            .0
+            .tui
+            .session
+            .editor
+            .set_line_text(0, "changed".into())
+            .unwrap();
+        for ch in ":q".chars() {
+            window.0.feed(Key::Char(ch));
+        }
+        window.0.feed(Key::Special("CR".into()));
+        assert!(!window.0.tui.quit);
+        assert!(
+            window.0.tui.message.contains("E37"),
+            "expected E37 on the message line, got {:?}",
+            window.0.tui.message
+        );
+    }
+
+    #[test]
+    fn save_all_and_quit_saves_named_buffers_and_reports_unnamed_ones() {
+        let dir = std::env::temp_dir().join(format!("rvim_gui_saveall_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)
+            .unwrap_or_else(|error| panic!("cannot create {dir:?}: {error}"));
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one\n").unwrap();
+        let mut session = Session::new();
+        session.ex("set hidden").unwrap();
+        session.ex(&format!("edit {}", file.display())).unwrap();
+        session.editor.set_line_text(0, "SAVED".into()).unwrap();
+        let mut gui = match Gui::new(session) {
+            Ok(gui) => gui,
+            Err((_, message)) => panic!("{message}"),
+        };
+        assert!(gui.save_all_and_quit());
+        assert!(gui.tui.quit);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "SAVED\n");
+        gui.cleanup();
+
+        // An unnamed modified buffer cannot be written: report E32 and stay up
+        // instead of silently discarding it.
+        let mut session = Session::new();
+        session.editor.set_line_text(0, "no name".into()).unwrap();
+        let mut gui = match Gui::new(session) {
+            Ok(gui) => gui,
+            Err((_, message)) => panic!("{message}"),
+        };
+        assert!(!gui.save_all_and_quit());
+        assert!(!gui.tui.quit);
+        assert!(
+            gui.tui.message.contains("E32"),
+            "expected E32 on the message line, got {:?}",
+            gui.tui.message
+        );
+        gui.cleanup();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

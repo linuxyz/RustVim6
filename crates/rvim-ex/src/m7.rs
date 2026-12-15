@@ -299,12 +299,17 @@ fn drain_job(job: &mut Job, out_events: &mut Vec<String>, err_events: &mut Vec<S
 
 /// Run callbacks for pending job/timer/channel events.  Safe to call between
 /// commands; re-entrant calls are ignored.
-pub fn pump(ed: &mut Editor, env: &mut Env, state: &mut ScriptState) {
+///
+/// Returns true when the pump produced something that can change the screen
+/// (a callback or timer fired, a job exited, terminal output arrived, or a
+/// channel received data) so front-ends can avoid repainting on an idle tick.
+pub fn pump(ed: &mut Editor, env: &mut Env, state: &mut ScriptState) -> bool {
     if state.m7.pumping {
-        return;
+        return false;
     }
     state.m7.pumping = true;
     let now = Instant::now();
+    let mut changed = false;
     let mut callbacks: Vec<(Value, Vec<Value>)> = Vec::new();
     let mut terminal_lines: Vec<(i32, Vec<String>)> = Vec::new();
     let job_ids: Vec<i64> = state.m7.jobs.keys().copied().collect();
@@ -342,6 +347,7 @@ pub fn pump(ed: &mut Editor, env: &mut Env, state: &mut ScriptState) {
                     if let Ok(Some(status)) = child.try_wait() {
                         job.status = "dead";
                         job.exitval = status.code().map(i64::from).unwrap_or(-1);
+                        changed = true;
                     }
                 }
             }
@@ -372,6 +378,7 @@ pub fn pump(ed: &mut Editor, env: &mut Env, state: &mut ScriptState) {
         }
         if let Some(buf) = terminal {
             if !lines.is_empty() {
+                changed = true;
                 terminal_lines.push((buf, lines));
             }
         }
@@ -401,10 +408,12 @@ pub fn pump(ed: &mut Editor, env: &mut Env, state: &mut ScriptState) {
         if let Some(rx) = &channel.rx {
             while let Ok(chunk) = rx.try_recv() {
                 channel.buffer.extend_from_slice(&chunk);
+                changed = true;
             }
         }
     }
     state.m7.pumping = false;
+    changed = changed || !callbacks.is_empty() || !terminal_lines.is_empty();
     for (callback, args) in callbacks {
         if let Err(e) = crate::script::invoke_callback(ed, env, state, &callback, args) {
             ed.emsg(e.to_string());
@@ -424,6 +433,7 @@ pub fn pump(ed: &mut Editor, env: &mut Env, state: &mut ScriptState) {
             }
         }
     }
+    changed
 }
 
 fn channel_read(state: &mut ScriptState, id: i64, raw: bool) -> VimResult<Value> {

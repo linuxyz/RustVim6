@@ -51,20 +51,29 @@ fn decode_one(input: &[u8]) -> Option<(Key, usize)> {
         b'\t' => Some((Key::Special("TAB".into()), 1)),
         0x7f => Some((Key::Special("BS".into()), 1)),
         0x08 => Some((Key::Special("BS".into()), 1)),
-        0x00 => Some((Key::Special("C-@".into()), 1)),
-        1..=0x1a => {
-            let letter = (b'a' + first - 1) as char;
-            Some((
-                Key::Special(format!("C-{}", letter.to_ascii_uppercase())),
-                1,
-            ))
-        }
-        0x1c..=0x1f => Some((
-            Key::Special(format!("C-{}", (b'\\' + first - 0x1c) as char)),
-            1,
-        )),
+        b if b < 0x20 => control_key(b).map(|key| (key, 1)),
         b if b < 0x80 => Some((Key::Char(b as char), 1)),
         _ => decode_utf8(input),
+    }
+}
+
+/// The Vim key produced by a C0 control byte, matching the terminal decoder.
+///
+/// The Windows GUI uses this too so a `WM_CHAR` with the Ctrl modifier held
+/// (for example `Ctrl+[` -> 0x1b, `Ctrl+\` -> 0x1c) reaches the same key the
+/// terminal would feed. Bytes the terminal does not turn into a control key
+/// (and the printable range) return `None`. 0x1b maps to `ESC`; the terminal's
+/// `decode_one` handles escape sequences before consulting this table.
+pub fn control_key(byte: u8) -> Option<Key> {
+    match byte {
+        0x00 => Some(Key::Special("C-@".into())),
+        1..=0x1a => {
+            let letter = (b'a' + byte - 1) as char;
+            Some(Key::Special(format!("C-{}", letter.to_ascii_uppercase())))
+        }
+        0x1b => Some(Key::Special("ESC".into())),
+        0x1c..=0x1f => Some(Key::Special(format!("C-{}", (b'\\' + byte - 0x1c) as char))),
+        _ => None,
     }
 }
 
@@ -240,6 +249,26 @@ mod tests {
         assert_eq!(decode(&[0x7f]), vec![Key::Special("BS".into())]);
         assert_eq!(decode(&[0x01]), vec![Key::Special("C-A".into())]);
         assert_eq!(decode(&[0x17]), vec![Key::Special("C-W".into())]);
+        assert_eq!(decode(&[0x1c]), vec![Key::Special("C-\\".into())]);
+        assert_eq!(decode(&[0x1d]), vec![Key::Special("C-]".into())]);
+        assert_eq!(decode(&[0x1e]), vec![Key::Special("C-^".into())]);
+        assert_eq!(decode(&[0x1f]), vec![Key::Special("C-_".into())]);
+        assert_eq!(decode(&[0x00]), vec![Key::Special("C-@".into())]);
+    }
+
+    #[test]
+    fn control_key_table_matches_vim_names() {
+        assert_eq!(control_key(0x00), Some(Key::Special("C-@".into())));
+        assert_eq!(control_key(0x01), Some(Key::Special("C-A".into())));
+        assert_eq!(control_key(0x1a), Some(Key::Special("C-Z".into())));
+        assert_eq!(control_key(0x1b), Some(Key::Special("ESC".into())));
+        assert_eq!(control_key(0x1c), Some(Key::Special("C-\\".into())));
+        assert_eq!(control_key(0x1d), Some(Key::Special("C-]".into())));
+        assert_eq!(control_key(0x1e), Some(Key::Special("C-^".into())));
+        assert_eq!(control_key(0x1f), Some(Key::Special("C-_".into())));
+        // Printable bytes are WM_CHAR characters, not control keys.
+        assert_eq!(control_key(b' '), None);
+        assert_eq!(control_key(b'a'), None);
     }
 
     #[test]

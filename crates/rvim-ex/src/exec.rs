@@ -1239,9 +1239,11 @@ fn cmd_edit(
     state: &mut ScriptState,
     p: &ParsedEx,
 ) -> VimResult<ExOutcome> {
-    // ":e" refuses to abandon unsaved changes; ":e!" overrides
+    // ":e" refuses to abandon unsaved changes; ":e!" overrides and 'hidden'
+    // lets a changed buffer stay loaded when editing another file
     // (ex_cmds.c:2593-2604 do_ecmd → check_changed(CCGD_EXCMD) → E37).
-    if !p.bang && ed.current_buffer().is_changed() {
+    let hidden_switch = !p.args.is_empty() && ed.opt_bool("hidden", false);
+    if !p.bang && !hidden_switch && ed.current_buffer().is_changed() {
         return Err(VimError::new(
             "E37",
             "No write since last change (add ! to override)".to_string(),
@@ -2521,6 +2523,54 @@ mod tests {
         assert_eq!(ed.current_buffer().full_text(), "dog bat dog");
         run_line(&mut ed, "1s/dog/X/").unwrap();
         assert_eq!(ed.current_buffer().full_text(), "X bat dog");
+    }
+
+    #[test]
+    fn wqall_writes_every_changed_buffer_and_quits() {
+        let dir = std::env::temp_dir().join(format!("rvim_wqall_ok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("a.txt");
+        let second = dir.join("b.txt");
+        std::fs::write(&first, "one\n").unwrap();
+        std::fs::write(&second, "two\n").unwrap();
+        let mut ed = Editor::new();
+        run_line(&mut ed, "set hidden").unwrap();
+        run_line(&mut ed, &format!("edit {}", first.display())).unwrap();
+        ed.set_line_text(0, "ONE".into()).unwrap();
+        run_line(&mut ed, &format!("edit {}", second.display())).unwrap();
+        ed.set_line_text(0, "TWO".into()).unwrap();
+        let out = run_line(&mut ed, "wqall").unwrap();
+        assert!(matches!(out, ExOutcome::QuitAll { exit_code: 0, .. }));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "ONE\n");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "TWO\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wqall_with_unnamed_changed_buffer_reports_e32_and_does_not_quit() {
+        let dir = std::env::temp_dir().join(format!("rvim_wqall_e32_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let named = dir.join("a.txt");
+        std::fs::write(&named, "one\n").unwrap();
+        let mut ed = Editor::new();
+        run_line(&mut ed, "set hidden").unwrap();
+        run_line(&mut ed, &format!("edit {}", named.display())).unwrap();
+        ed.set_line_text(0, "ONE".into()).unwrap();
+        run_line(&mut ed, "enew").unwrap();
+        ed.set_line_text(0, "unnamed".into()).unwrap();
+        let err = run_line(&mut ed, "wqall").unwrap_err();
+        assert_eq!(err.code, "E32");
+        // The writable buffer was still saved, the unnamed one is still changed,
+        // and the command failed instead of returning QuitAll.
+        assert_eq!(std::fs::read_to_string(&named).unwrap(), "ONE\n");
+        assert!(
+            ed.all_buffers()
+                .iter()
+                .any(|b| b.is_changed() && b.name.is_none())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
