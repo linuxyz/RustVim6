@@ -89,6 +89,7 @@ pwsh -File scripts/vim9_conformance.ps1                # class/enum/interface/ty
 - 闭包捕获是定义时快照（与 legacy lambda 相同），不是 9.2 的共享变量单元。
 - 块 lambda `(x) => { ... }` 不支持（仅表达式体）。
 - `:defcompile` 为 no-op；`assert_fails()` 的 `{lnum}`/`{context}` 不校验。
+- `const`/`final` 目前只保证脚本与局部变量的重新赋值报错；`const` 容器内容尚未锁定，`final` 容器的原地修改也尚未与 `const` 区分。
 - `test_vim9_*` 的其余 5 个 9.2 文件尚不能完整 source（heredoc/块 lambda/嵌入式语言等），故未纳入公开通过率。
 
 ## 8. 与旧版（v8.2.5172）M9 的关系

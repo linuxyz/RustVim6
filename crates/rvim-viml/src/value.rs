@@ -124,6 +124,18 @@ pub struct FuncRef {
     pub vim9_lambda: Option<Rc<crate::vim9::runtime::Vim9Lambda>>,
 }
 
+/// Vim compares named funcrefs by name/partial arguments, but two separately
+/// created lambdas are distinct function values even when their bodies look
+/// identical. Sharing an Rc (assignment/copy) is the same lambda identity.
+pub fn funcref_equal(a: &Rc<FuncRef>, b: &Rc<FuncRef>) -> bool {
+    let is_lambda = |f: &FuncRef| f.lambda.is_some() || f.vim9_lambda.is_some();
+    if is_lambda(a) || is_lambda(b) {
+        Rc::ptr_eq(a, b)
+    } else {
+        a.name == b.name && a.partial == b.partial
+    }
+}
+
 impl PartialEq for FuncRef {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name && self.partial == other.partial
@@ -641,8 +653,18 @@ pub fn compare_values(a: &Value, b: &Value) -> i64 {
 /// that Strings and Numbers are different types and so are Floats and Numbers.
 /// Used recursively for container comparison and by `index()`/`count()`/`uniq()`.
 pub fn tv_equal(a: &Value, b: &Value) -> bool {
+    tv_equal_depth(a, b, false, 0)
+}
+
+/// `tv_equal()` with case-insensitive string comparison applied recursively to
+/// container elements (the `ic` argument of Vim's `tv_equal`).
+pub fn tv_equal_ignore_case(a: &Value, b: &Value) -> bool {
+    tv_equal_depth(a, b, true, 0)
+}
+
+fn tv_equal_depth(a: &Value, b: &Value, ignore_case: bool, depth: usize) -> bool {
     const MAX_DEPTH: usize = 1000;
-    fn go(a: &Value, b: &Value, depth: usize) -> bool {
+    {
         if depth > MAX_DEPTH {
             return true; // vim guesses "equal" past its recursion limit
         }
@@ -655,23 +677,33 @@ pub fn tv_equal(a: &Value, b: &Value) -> bool {
             (Value::List(x), Value::List(y)) => {
                 let x = x.borrow();
                 let y = y.borrow();
-                x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| go(a, b, depth + 1))
+                x.len() == y.len()
+                    && x.iter()
+                        .zip(y.iter())
+                        .all(|(a, b)| tv_equal_depth(a, b, ignore_case, depth + 1))
             }
             (Value::Dict(x), Value::Dict(y)) => {
                 let x = x.borrow();
                 let y = y.borrow();
                 x.len() == y.len()
-                    && x.iter()
-                        .all(|(k, v)| y.get(k).is_some_and(|w| go(v, w, depth + 1)))
+                    && x.iter().all(|(k, v)| {
+                        y.get(k)
+                            .is_some_and(|w| tv_equal_depth(v, w, ignore_case, depth + 1))
+                    })
             }
             (Value::Blob(x), Value::Blob(y)) => *x.borrow() == *y.borrow(),
-            (Value::Funcref(x), Value::Funcref(y)) => x.name == y.name && x.partial == y.partial,
+            (Value::Funcref(x), Value::Funcref(y)) => funcref_equal(x, y),
             (Value::Float(x), Value::Float(y)) => x == y,
-            (Value::String(x), Value::String(y)) => x == y,
+            (Value::String(x), Value::String(y)) => {
+                if ignore_case {
+                    x.to_lowercase() == y.to_lowercase()
+                } else {
+                    x == y
+                }
+            }
             _ => a.to_number() == b.to_number(),
         }
     }
-    go(a, b, 0)
 }
 
 /// Deep equality (`==` / `is` share this for scalars).
@@ -711,7 +743,7 @@ pub fn values_equal(a: &Value, b: &Value, depth: usize) -> bool {
         // (E691/E735/E977); report "not equal" rather than inventing equality.
         (Value::List(_) | Value::Dict(_) | Value::Blob(_), _)
         | (_, Value::List(_) | Value::Dict(_) | Value::Blob(_)) => false,
-        (Value::Funcref(x), Value::Funcref(y)) => x.name == y.name && x.partial == y.partial,
+        (Value::Funcref(x), Value::Funcref(y)) => funcref_equal(x, y),
         (Value::Funcref(_), _) | (_, Value::Funcref(_)) => false,
         (Value::Float(_), _) | (_, Value::Float(_)) => {
             a.to_float().unwrap_or(0.0) == b.to_float().unwrap_or(0.0)

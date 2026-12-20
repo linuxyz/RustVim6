@@ -110,8 +110,26 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
 
 // ---------------------------------------------------------------- mapnew()
 
-/// `mapnew({list}, {expr})` / `mapnew({dict}, {expr})`: like `map()` but the
-/// original container is left untouched (`list_filter_map` / FILTERMAP_MAPNEW).
+/// Split a String into Vim base characters: a base character keeps any
+/// following composing characters (`mbyte.c: utfc_ptr2len()` / `mb_ptr2len()`).
+fn base_char_slices(text: &str) -> Vec<&str> {
+    let mut units = Vec::new();
+    let mut start = 0;
+    for (idx, c) in text.char_indices() {
+        if idx > start && !crate::builtins_s1::is_composing(c) {
+            units.push(&text[start..idx]);
+            start = idx;
+        }
+    }
+    if start < text.len() {
+        units.push(&text[start..]);
+    }
+    units
+}
+
+/// `mapnew({expr1}, {expr2})` for a List, Dictionary, String or Blob: like
+/// `map()` but the original container is left untouched
+/// (`list_filter_map` / FILTERMAP_MAPNEW).
 fn mapnew(args: &[Value], env: &mut Env, host: &mut dyn Host) -> ValueResult {
     let target = arg(args, 0);
     let func = arg(args, 1);
@@ -144,10 +162,51 @@ fn mapnew(args: &[Value], env: &mut Env, host: &mut dyn Host) -> ValueResult {
             }
             Ok(Value::dict(out))
         }
+        // Each character (including composing characters) produces one
+        // String; the result must be a String (strings.c string_filter_map).
+        Value::String(text) => {
+            let mut out = String::new();
+            for (idx, unit) in base_char_slices(text).into_iter().enumerate() {
+                let mapped = apply_mapper(
+                    &func,
+                    &Value::String(unit.to_string()),
+                    Value::Number(idx as i64),
+                    env,
+                    host,
+                )?;
+                match mapped {
+                    Value::String(s) => out.push_str(&s),
+                    _ => return Err(err("E928", "String required")),
+                }
+            }
+            Ok(Value::String(out))
+        }
+        // Each byte produces one Number; the result must be a Number or Bool
+        // (blob.c blob_filter_map).
+        Value::Blob(blob) => {
+            let bytes = blob.borrow().clone();
+            let mut out = Vec::with_capacity(bytes.len());
+            for (idx, byte) in bytes.iter().enumerate() {
+                let mapped = apply_mapper(
+                    &func,
+                    &Value::Number(i64::from(*byte)),
+                    Value::Number(idx as i64),
+                    env,
+                    host,
+                )?;
+                let transformed = match mapped {
+                    Value::Number(n) => n as u8,
+                    Value::Bool(b) => u8::from(b),
+                    _ => return Err(err("E978", "Invalid operation for Blob")),
+                };
+                out.push(transformed);
+            }
+            Ok(Value::blob(out))
+        }
         other => Err(err(
             "E896",
             format!(
-                "Argument of mapnew() must be a List or Dictionary, not {}",
+                "Argument of mapnew() must be a List, Dictionary, String or Blob, not {}",
                 other.type_name()
             ),
         )),
@@ -162,149 +221,234 @@ fn apply_mapper(
     env: &mut Env,
     host: &mut dyn Host,
 ) -> ValueResult {
-    match func {
-        Value::String(src) => {
-            let saved_val = env.vvars.get("val").cloned();
-            let saved_key = env.vvars.get("key").cloned();
-            env.vvars.insert("val".to_string(), value.clone());
-            env.vvars.insert("key".to_string(), key);
-            let result = parse_expression(src).and_then(|expr| eval(&expr, env, host));
-            match saved_val {
-                Some(v) => {
-                    env.vvars.insert("val".to_string(), v);
-                }
-                None => {
-                    env.vvars.remove("val");
-                }
-            }
-            match saved_key {
-                Some(v) => {
-                    env.vvars.insert("key".to_string(), v);
-                }
-                None => {
-                    env.vvars.remove("key");
-                }
-            }
-            result
-        }
+    // filter_map_one() sets v:val (and the caller sets v:key) before
+    // evaluating either the expression string or calling the Funcref.
+    let saved_val = env.vvars.get("val").cloned();
+    let saved_key = env.vvars.get("key").cloned();
+    env.vvars.insert("val".to_string(), value.clone());
+    env.vvars.insert("key".to_string(), key.clone());
+    let result = match func {
+        Value::String(src) => parse_expression(src).and_then(|expr| eval(&expr, env, host)),
         other => call_value(other, vec![key, value.clone()], env, host),
+    };
+    match saved_val {
+        Some(v) => {
+            env.vvars.insert("val".to_string(), v);
+        }
+        None => {
+            env.vvars.remove("val");
+        }
     }
+    match saved_key {
+        Some(v) => {
+            env.vvars.insert("key".to_string(), v);
+        }
+        None => {
+            env.vvars.remove("key");
+        }
+    }
+    result
 }
 
-// ------------------------------------------------------- matchlist()/matchstrpos()
+// ------------------------------------------------- match()/matchstr() family
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MatchKind {
+/// Which match function is being evaluated.  All five share the reference
+/// implementation `evalfunc.c: find_some_match()`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MatchKind {
+    /// `match()`: byte offset (String) or item index (List).
+    Match,
+    /// `matchend()`: byte offset after the match (String) or item index (List).
+    End,
+    /// `matchstr()`: matched text (String) or the whole matching item (List).
+    Str,
     /// `matchlist()`: `[matched, \(group)...]`, empty list when no match.
     List,
-    /// `matchstrpos()`: `[matched, start, end]` (plus the index for a List).
+    /// `matchstrpos()`: `[matched, start, end]` (plus the item index for a List).
     Pos,
 }
 
-/// Shared implementation of `matchlist()` and `matchstrpos()` (reference:
-/// evalfunc.c `find_some_match()` with MATCH_LIST / MATCH_POS).
-fn find_some_match(args: &[Value], kind: MatchKind) -> ValueResult {
+/// Shared implementation of `match()`, `matchend()`, `matchstr()`,
+/// `matchlist()` and `matchstrpos()` (reference: evalfunc.c
+/// `find_some_match()`, MATCH_MATCH / MATCH_END / MATCH_STR / MATCH_LIST /
+/// MATCH_POS).
+///
+/// `args` are the raw builtin arguments: `[expr, pat, start, count]`.
+pub(crate) fn find_some_match(args: &[Value], kind: MatchKind) -> ValueResult {
     let pat = sarg(args, 1);
-    let start = if args.len() > 2 {
-        narg(args, 2).max(0)
-    } else {
-        0
-    };
-    let nth = if args.len() > 3 {
+    let has_start = args.len() > 2;
+    let start = if has_start { narg(args, 2) } else { 0 };
+    let has_count = args.len() > 3;
+    // A count of zero or less behaves like the first match: reference
+    // `find_some_match()` decrements before comparing with zero.
+    let nth = if has_count {
         narg(args, 3).max(1) as usize
     } else {
         1
     };
     match arg(args, 0) {
-        Value::String(text) => {
-            let byte_start = {
-                let mut b = start as usize;
-                if b > text.len() {
-                    b = text.len();
-                }
-                while b < text.len() && !text.is_char_boundary(b) {
-                    b += 1;
-                }
-                b
-            };
-            let start_char = text[..byte_start].chars().count();
-            let chars: Vec<char> = text.chars().collect();
-            match find_nth_match(&pat, &chars, start_char, nth) {
-                Some(m) => Ok(pos_or_list_result(&chars, 0, None, &m, kind)),
-                None => Ok(no_match_result(kind, None)),
-            }
-        }
+        Value::String(text) => match_string(&text, &pat, has_start, start, has_count, nth, kind),
         Value::List(list) => {
             let items = list.borrow().clone();
-            let mut first = start as usize;
-            if first > items.len() {
-                first = items.len();
-            }
-            let mut remaining = nth;
-            for (idx, item) in items.iter().enumerate().skip(first) {
-                let text = item.to_string_value();
-                let chars: Vec<char> = text.chars().collect();
-                if let Some(m) = find_nth_match(&pat, &chars, 0, 1) {
-                    remaining -= 1;
-                    if remaining == 0 {
-                        return Ok(pos_or_list_result(&chars, 0, Some(idx), &m, kind));
-                    }
-                }
-            }
-            Ok(no_match_result(kind, Some(0)))
+            Ok(match_list(&items, &pat, has_start, start, nth, kind))
         }
-        other => Err(err(
-            "E714",
-            format!(
-                "First argument of matchlist()/matchstrpos() must be a String or List, not {}",
-                other.type_name()
-            ),
-        )),
+        // Preserve the old match()/matchend()/matchstr() behaviour: a
+        // non-container first argument is used as a String.  matchlist() and
+        // matchstrpos() have always required a String or List.
+        other => match kind {
+            MatchKind::Match | MatchKind::End | MatchKind::Str => {
+                let text = other.to_string_value();
+                match_string(&text, &pat, has_start, start, has_count, nth, kind)
+            }
+            MatchKind::List | MatchKind::Pos => Err(err(
+                "E714",
+                format!(
+                    "First argument of matchlist()/matchstrpos() must be a String or List, not {}",
+                    other.type_name()
+                ),
+            )),
+        },
     }
 }
 
-fn pos_or_list_result(
+fn match_string(
+    text: &str,
+    pat: &str,
+    has_start: bool,
+    start: i64,
+    has_count: bool,
+    nth: usize,
+    kind: MatchKind,
+) -> ValueResult {
+    let chars: Vec<char> = text.chars().collect();
+    // Reference: a start past the end of the String is out of range and
+    // yields no match; negative starts are treated as zero.
+    let start_byte = if !has_start || start < 0 {
+        0
+    } else if start > text.len() as i64 {
+        return Ok(no_match_result(kind, false));
+    } else {
+        start as usize
+    };
+    let mut byte_start = start_byte;
+    while byte_start < text.len() && !text.is_char_boundary(byte_start) {
+        byte_start += 1;
+    }
+    let start_char = text[..byte_start].chars().count();
+    // Without {count} the String effectively starts at {start}, so "^" can
+    // match there.  With {count} the whole String is searched and matches
+    // before {start} are only ignored, so "^" keeps anchoring at byte 0.
+    let anchor = if has_count { 0 } else { start_char };
+    match find_nth_match(pat, &chars, start_char, nth, anchor) {
+        Some(m) => Ok(match_string_result(&chars, &m, kind)),
+        None => Ok(no_match_result(kind, false)),
+    }
+}
+
+fn match_list(
+    items: &[Value],
+    pat: &str,
+    has_start: bool,
+    start: i64,
+    nth: usize,
+    kind: MatchKind,
+) -> Value {
+    let len = items.len() as i64;
+    let first = if has_start {
+        // Negative indexes count from the end, as in list_find().
+        let resolved = if start < 0 {
+            len.checked_add(start)
+        } else {
+            Some(start)
+        };
+        match resolved {
+            Some(idx) if idx >= 0 && idx < len => idx as usize,
+            _ => return no_match_result(kind, true),
+        }
+    } else {
+        if items.is_empty() {
+            return no_match_result(kind, true);
+        }
+        0
+    };
+    let mut remaining = nth;
+    for (idx, item) in items.iter().enumerate().skip(first) {
+        let text = item.to_string_value();
+        let chars: Vec<char> = text.chars().collect();
+        if let Some(m) = find_nth_match(pat, &chars, 0, 1, 0) {
+            remaining -= 1;
+            if remaining == 0 {
+                return match_list_result(items, idx, &chars, &m, kind);
+            }
+        }
+    }
+    no_match_result(kind, true)
+}
+
+fn match_string_result(chars: &[char], m: &ReMatch, kind: MatchKind) -> Value {
+    match kind {
+        MatchKind::Match => Value::Number(byte_len(chars, m.start) as i64),
+        MatchKind::End => Value::Number(byte_len(chars, m.end) as i64),
+        MatchKind::Str => Value::String(chars[m.start..m.end].iter().collect()),
+        MatchKind::List => matchlist_value(chars, m),
+        MatchKind::Pos => pos_value(chars, m, None),
+    }
+}
+
+fn match_list_result(
+    items: &[Value],
+    item_idx: usize,
     chars: &[char],
-    base: usize,
-    item_idx: Option<usize>,
     m: &ReMatch,
     kind: MatchKind,
 ) -> Value {
-    let full = chars[m.start..m.end].iter().collect::<String>();
     match kind {
-        MatchKind::List => {
-            let mut out = Vec::with_capacity(10);
-            for i in 0..10 {
-                let text = m
-                    .caps
-                    .get(i)
-                    .and_then(|c| *c)
-                    .map(|(s, e)| chars[s..e].iter().collect::<String>())
-                    .unwrap_or_default();
-                out.push(Value::String(text));
-            }
-            Value::list(out)
-        }
-        MatchKind::Pos => {
-            let start_byte = base + byte_len(chars, m.start);
-            let end_byte = base + byte_len(chars, m.end);
-            let mut out = vec![Value::String(full)];
-            if let Some(idx) = item_idx {
-                out.push(Value::Number(idx as i64));
-            }
-            out.push(Value::Number(start_byte as i64));
-            out.push(Value::Number(end_byte as i64));
-            Value::list(out)
-        }
+        // In a List match()/matchend() return the item index.
+        MatchKind::Match | MatchKind::End => Value::Number(item_idx as i64),
+        // matchstr() returns the matching item with its type unchanged.
+        MatchKind::Str => items[item_idx].clone(),
+        MatchKind::List => matchlist_value(chars, m),
+        // matchstrpos() returns the matched text inside the item plus the
+        // item index and the byte positions inside the item's string.
+        MatchKind::Pos => pos_value(chars, m, Some(item_idx)),
     }
 }
 
-fn no_match_result(kind: MatchKind, item_idx: Option<usize>) -> Value {
+fn matchlist_value(chars: &[char], m: &ReMatch) -> Value {
+    let mut out = Vec::with_capacity(10);
+    for i in 0..10 {
+        let text = m
+            .caps
+            .get(i)
+            .and_then(|c| *c)
+            .map(|(s, e)| chars[s..e].iter().collect::<String>())
+            .unwrap_or_default();
+        out.push(Value::String(text));
+    }
+    Value::list(out)
+}
+
+fn pos_value(chars: &[char], m: &ReMatch, item_idx: Option<usize>) -> Value {
+    let full = chars[m.start..m.end].iter().collect::<String>();
+    let start_byte = byte_len(chars, m.start);
+    let end_byte = byte_len(chars, m.end);
+    let mut out = vec![Value::String(full)];
+    if let Some(idx) = item_idx {
+        out.push(Value::Number(idx as i64));
+    }
+    out.push(Value::Number(start_byte as i64));
+    out.push(Value::Number(end_byte as i64));
+    Value::list(out)
+}
+
+fn no_match_result(kind: MatchKind, is_list: bool) -> Value {
     match kind {
+        MatchKind::Match | MatchKind::End => Value::Number(-1),
+        MatchKind::Str => Value::string(""),
         MatchKind::List => Value::list(Vec::new()),
         MatchKind::Pos => {
             let mut out = vec![Value::string("")];
-            if item_idx.is_some() {
+            if is_list {
                 out.push(Value::Number(-1));
             }
             out.push(Value::Number(-1));
@@ -575,15 +719,17 @@ struct ReMatcher<'a> {
 }
 
 /// Search `pat` in `chars` starting at character index `start`, returning the
-/// leftmost match.
-fn re_search(pattern: &str, chars: &[char], start: usize) -> Option<ReMatch> {
+/// leftmost match.  `^` only matches at character index `anchor` (the start of
+/// the string, or the start of the sliced string when there is no count).
+fn re_search_from(pattern: &str, chars: &[char], start: usize, anchor: usize) -> Option<ReMatch> {
     let (alt, groups) = ReParser::parse(pattern);
     let begin = start.min(chars.len());
+    let anchor = anchor.min(chars.len());
     for at in begin..=chars.len() {
         let mut caps: Vec<Option<(usize, usize)>> = vec![None; groups + 1];
         let mut matcher = ReMatcher {
             text: chars,
-            search_start: at,
+            search_start: anchor,
             steps: 0,
             limit: 200_000,
         };
@@ -744,16 +890,29 @@ impl ReMatcher<'_> {
 }
 
 /// Find the `nth` match of `pat` in `chars` starting at character index `start`.
-fn find_nth_match(pattern: &str, chars: &[char], start: usize, nth: usize) -> Option<ReMatch> {
+/// `anchor` is the character index where `^` may match.
+fn find_nth_match(
+    pattern: &str,
+    chars: &[char],
+    start: usize,
+    nth: usize,
+    anchor: usize,
+) -> Option<ReMatch> {
     let mut cursor = start;
     let mut remaining = nth.max(1);
     loop {
-        let m = re_search(pattern, chars, cursor)?;
+        let m = re_search_from(pattern, chars, cursor, anchor)?;
         remaining -= 1;
         if remaining == 0 {
             return Some(m);
         }
+        // Reference advances one character past the start of the previous
+        // match (startp[0] + mb_ptr2len(startp[0])); a character includes its
+        // following composing characters.
         cursor = m.start + 1;
+        while cursor < chars.len() && crate::builtins_s1::is_composing(chars[cursor]) {
+            cursor += 1;
+        }
         if cursor > chars.len() {
             return None;
         }
@@ -1097,13 +1256,23 @@ fn mkdir(args: &[Value]) -> ValueResult {
     }
     let path = Path::new(&name);
     let parents = args.len() > 1 && sarg(args, 1) == "p";
-    if parents {
+    let created = if parents {
+        // With "p" an existing directory is not an error; any real failure
+        // (e.g. the path exists as a file) still raises E739.
         if path.is_dir() {
-            return Ok(Value::Number(1));
+            true
+        } else {
+            fs::create_dir_all(path).is_ok()
         }
-        Ok(Value::Number(i64::from(fs::create_dir_all(path).is_ok())))
     } else {
-        Ok(Value::Number(i64::from(fs::create_dir(path).is_ok())))
+        // Without "p" an existing directory is a failure too
+        // (filepath.c f_mkdir -> vim_mkdir_emsg).
+        fs::create_dir(path).is_ok()
+    };
+    if created {
+        Ok(Value::Number(1))
+    } else {
+        Err(err("E739", format!("Cannot create directory: {name}")))
     }
 }
 
@@ -1507,7 +1676,18 @@ fn resolve_fn(args: &[Value]) -> ValueResult {
 /// `blob_reduce()`).
 fn reduce(args: &[Value], env: &mut Env, host: &mut dyn Host) -> ValueResult {
     let target = arg(args, 0);
+    if !matches!(target, Value::List(_) | Value::String(_) | Value::Blob(_)) {
+        return Err(err("E1098", "String, List or Blob required"));
+    }
     let func = arg(args, 1);
+    let empty_func = match &func {
+        Value::String(s) => s.is_empty(),
+        Value::Funcref(f) => f.name.is_empty() && f.lambda.is_none() && f.vim9_lambda.is_none(),
+        _ => false,
+    };
+    if empty_func {
+        return Err(err("E1132", "Missing function argument"));
+    }
     if !matches!(func, Value::Funcref(_) | Value::String(_)) {
         return Err(err("E475", "Missing function argument"));
     }
@@ -1536,26 +1716,34 @@ fn reduce(args: &[Value], env: &mut Env, host: &mut dyn Host) -> ValueResult {
         }
         Value::String(text) => {
             if has_initial && !matches!(arg(args, 2), Value::String(_)) {
-                return Err(err("E475", "String expected for argument 3"));
+                return Err(err("E1253", "String expected for argument 3"));
             }
-            let chars: Vec<char> = text.chars().collect();
+            // Iterate by base character so composing marks stay with the
+            // character they belong to (strings.c copy_first_char_to_tv() uses
+            // mb_ptr2len(), which includes composing characters).
+            let units = base_char_slices(text);
             let (mut acc, start) = if has_initial {
                 (arg(args, 2), 0)
             } else {
-                let Some(first) = chars.first() else {
+                let Some(first) = units.first() else {
                     return Err(empty_error("String"));
                 };
-                (Value::String(first.to_string()), 1)
+                (Value::String((*first).to_string()), 1)
             };
-            for c in chars.iter().skip(start) {
-                acc = call_value(&func, vec![acc, Value::String(c.to_string())], env, host)?;
+            for unit in units.iter().skip(start) {
+                acc = call_value(
+                    &func,
+                    vec![acc, Value::String((*unit).to_string())],
+                    env,
+                    host,
+                )?;
             }
             Ok(acc)
         }
         Value::Blob(blob) => {
             let bytes = blob.borrow().clone();
             if has_initial && !matches!(arg(args, 2), Value::Number(_)) {
-                return Err(err("E475", "Number expected for argument 3"));
+                return Err(err("E39", "Number expected"));
             }
             let (mut acc, start) = if has_initial {
                 (arg(args, 2), 0)
@@ -1571,7 +1759,7 @@ fn reduce(args: &[Value], env: &mut Env, host: &mut dyn Host) -> ValueResult {
             Ok(acc)
         }
         other => Err(err(
-            "E475",
+            "E1098",
             format!(
                 "String, List or Blob required for reduce(), not {}",
                 other.type_name()
@@ -1706,6 +1894,10 @@ mod tests {
         super::call(name, args, &mut env, &mut host).expect("function should be handled")
     }
 
+    fn match_call(kind: MatchKind, args: &[Value]) -> ValueResult {
+        find_some_match(args, kind)
+    }
+
     fn line_served(name: &str, args: &[Value], lines: &[&str]) -> ValueResult {
         let mut env = Env::new();
         let mut host = LineHost {
@@ -1784,6 +1976,87 @@ mod tests {
         let not_callable =
             hcall("mapnew", &[Value::list(Vec::new()), Value::Number(3)]).unwrap_err();
         assert_eq!(not_callable.code, "E731");
+        let not_container =
+            hcall("mapnew", &[Value::Number(5), Value::string("v:val")]).unwrap_err();
+        assert_eq!(not_container.code, "E896");
+    }
+
+    #[test]
+    fn mapnew_list_v_key_for_expression_and_lambda() {
+        let original = Value::list(vec![Value::Number(10), Value::Number(20)]);
+        // The expression form sees v:key as the list index.
+        let keys = hcall("mapnew", &[original.clone(), Value::string("v:key")]).unwrap();
+        assert_eq!(keys.to_string_value(), "[0, 1]");
+        // A lambda receives (key, value) and can also read v:key/v:val.
+        let add_key = eval_value("{k, v -> k + v}");
+        let mapped = hcall("mapnew", &[original.clone(), add_key]).unwrap();
+        assert_eq!(mapped.to_string_value(), "[10, 21]");
+        let via_vvar = eval_value("{_, v -> v:key + v:val}");
+        let mapped = hcall("mapnew", &[original, via_vvar]).unwrap();
+        assert_eq!(mapped.to_string_value(), "[10, 21]");
+    }
+
+    #[test]
+    fn mapnew_dict_sees_v_key() {
+        let mut dict = VimDict::new();
+        dict.insert("a", Value::Number(1));
+        dict.insert("b", Value::Number(2));
+        let keys = hcall("mapnew", &[Value::dict(dict), Value::string("v:key")]).unwrap();
+        assert_eq!(keys.to_string_value(), "{'a': 'a', 'b': 'b'}");
+    }
+
+    #[test]
+    fn mapnew_string_transforms_base_characters() {
+        let original = Value::string("abc");
+        let mapped = hcall(
+            "mapnew",
+            &[
+                original.clone(),
+                Value::string("nr2char(char2nr(v:val) + 2)"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(mapped.to_string_value(), "cde");
+        assert_eq!(original.to_string_value(), "abc");
+        // v:key is the character index.
+        let keys = hcall(
+            "mapnew",
+            &[Value::string("abc"), Value::string("string(v:key)")],
+        )
+        .unwrap();
+        assert_eq!(keys.to_string_value(), "012");
+        // A composing character stays with its base character.
+        let grouped = hcall(
+            "mapnew",
+            &[
+                Value::string("a\u{0300}b"),
+                Value::string("'[' .. v:val .. ']'"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(grouped.to_string_value(), "[a\u{0300}][b]");
+        // The callback must return a String.
+        let bad = hcall("mapnew", &[Value::string("ab"), Value::string("1")]).unwrap_err();
+        assert_eq!(bad.code, "E928");
+    }
+
+    #[test]
+    fn mapnew_blob_transforms_bytes() {
+        let original = Value::blob(vec![0xDE, 0xAD]);
+        let mapped = hcall(
+            "mapnew",
+            &[original.clone(), Value::string("v:key + v:val")],
+        )
+        .unwrap();
+        assert_eq!(mapped.to_string_value(), "0zDEAE");
+        assert_eq!(original.to_string_value(), "0zDEAD");
+        // Lambda form, matching test_filter_map.vim Test_mapnew_blob.
+        let pick = eval_value("{k, v -> k == 1 ? 0x99 : v}");
+        let mapped = hcall("mapnew", &[Value::blob(vec![0x12, 0x34, 0x56]), pick]).unwrap();
+        assert_eq!(mapped.to_string_value(), "0z129956");
+        // The callback must return a Number (or Bool).
+        let bad = hcall("mapnew", &[Value::blob(vec![1]), Value::string("'x'")]).unwrap_err();
+        assert_eq!(bad.code, "E978");
     }
 
     #[test]
@@ -1853,6 +2126,299 @@ mod tests {
     }
 
     #[test]
+    fn match_core_counts_nth_match_on_strings() {
+        let args = |text: &str, pat: &str, start: i64, count: i64| {
+            vec![
+                Value::string(text),
+                Value::string(pat),
+                Value::Number(start),
+                Value::Number(count),
+            ]
+        };
+        // Audit repros.
+        assert_eq!(
+            match_call(MatchKind::Match, &args("abcabc", "a", 0, 2))
+                .unwrap()
+                .to_number(),
+            3
+        );
+        assert_eq!(
+            match_call(MatchKind::End, &args("abcabc", "a", 0, 2))
+                .unwrap()
+                .to_number(),
+            4
+        );
+        assert_eq!(
+            match_call(MatchKind::Str, &args("a1b2", r"\d", 0, 2))
+                .unwrap()
+                .to_string_value(),
+            "2"
+        );
+        assert_eq!(
+            match_call(MatchKind::Pos, &args("a1b2", r"\d", 0, 2))
+                .unwrap()
+                .to_string_value(),
+            "['2', 3, 4]"
+        );
+        // The next match starts one character after the previous match start,
+        // so overlapping matches are counted (match('testing', '..', 0, 2) == 1).
+        assert_eq!(
+            match_call(MatchKind::Match, &args("testing", "..", 0, 2))
+                .unwrap()
+                .to_number(),
+            1
+        );
+        assert_eq!(
+            match_call(MatchKind::Match, &args("testing", "..", 0, 3))
+                .unwrap()
+                .to_number(),
+            2
+        );
+        assert_eq!(
+            match_call(MatchKind::List, &args("abcd", "..", 0, 3))
+                .unwrap()
+                .to_string_value(),
+            "['cd', '', '', '', '', '', '', '', '', '']"
+        );
+        assert_eq!(
+            match_call(MatchKind::Pos, &args("abcd", "..", 0, 3))
+                .unwrap()
+                .to_string_value(),
+            "['cd', 2, 4]"
+        );
+        // A count of zero or less behaves like the first match.
+        assert_eq!(
+            match_call(MatchKind::Match, &args("abcabc", "a", 0, 0))
+                .unwrap()
+                .to_number(),
+            0
+        );
+    }
+
+    #[test]
+    fn match_core_string_start_and_anchor_rules() {
+        // Without a count, {start} acts like the String starts there, so "^"
+        // can match at {start}.
+        assert_eq!(
+            match_call(
+                MatchKind::Match,
+                &[Value::string("abc"), Value::string("^"), Value::Number(1)]
+            )
+            .unwrap()
+            .to_number(),
+            1
+        );
+        // With a count, matches before {start} are only ignored and "^" stays
+        // anchored at the real start of the String.
+        assert_eq!(
+            match_call(
+                MatchKind::Match,
+                &[
+                    Value::string("abc"),
+                    Value::string("^"),
+                    Value::Number(1),
+                    Value::Number(1)
+                ]
+            )
+            .unwrap()
+            .to_number(),
+            -1
+        );
+        // Negative String starts are clamped to 0; past-the-end starts are out
+        // of range and return no match.
+        assert_eq!(
+            match_call(
+                MatchKind::Match,
+                &[Value::string("abc"), Value::string("b"), Value::Number(-3)]
+            )
+            .unwrap()
+            .to_number(),
+            1
+        );
+        assert_eq!(
+            match_call(
+                MatchKind::Match,
+                &[Value::string("abc"), Value::string(""), Value::Number(4)]
+            )
+            .unwrap()
+            .to_number(),
+            -1
+        );
+        assert_eq!(
+            match_call(
+                MatchKind::Match,
+                &[Value::string("abc"), Value::string(""), Value::Number(3)]
+            )
+            .unwrap()
+            .to_number(),
+            3
+        );
+        // Byte offsets for non-ASCII text.
+        assert_eq!(
+            match_call(
+                MatchKind::Pos,
+                &[
+                    Value::string("あaあa"),
+                    Value::string("a"),
+                    Value::Number(0),
+                    Value::Number(2)
+                ]
+            )
+            .unwrap()
+            .to_string_value(),
+            "['a', 7, 8]"
+        );
+    }
+
+    #[test]
+    fn match_core_searches_lists() {
+        let list = || {
+            Value::list(vec![
+                Value::string("foo"),
+                Value::string("bar"),
+                Value::string("baz"),
+            ])
+        };
+        assert_eq!(
+            match_call(MatchKind::Match, &[list(), Value::string("ba")])
+                .unwrap()
+                .to_number(),
+            1
+        );
+        assert_eq!(
+            match_call(MatchKind::End, &[list(), Value::string("ba")])
+                .unwrap()
+                .to_number(),
+            1
+        );
+        assert_eq!(
+            match_call(MatchKind::Str, &[list(), Value::string("ba")])
+                .unwrap()
+                .to_string_value(),
+            "bar"
+        );
+        assert_eq!(
+            match_call(MatchKind::List, &[list(), Value::string("ba")])
+                .unwrap()
+                .to_string_value(),
+            "['ba', '', '', '', '', '', '', '', '', '']"
+        );
+        assert_eq!(
+            match_call(MatchKind::Pos, &[list(), Value::string("ba")])
+                .unwrap()
+                .to_string_value(),
+            "['ba', 1, 0, 2]"
+        );
+        // Negative list starts count from the end (list_find()).
+        let a = || {
+            Value::list(vec![
+                Value::string("a"),
+                Value::string("b"),
+                Value::string("a"),
+            ])
+        };
+        assert_eq!(
+            match_call(
+                MatchKind::Pos,
+                &[a(), Value::string("a"), Value::Number(-1)]
+            )
+            .unwrap()
+            .to_string_value(),
+            "['a', 2, 0, 1]"
+        );
+        assert_eq!(
+            match_call(
+                MatchKind::Match,
+                &[a(), Value::string("a"), Value::Number(-2)]
+            )
+            .unwrap()
+            .to_number(),
+            2
+        );
+        assert_eq!(
+            match_call(
+                MatchKind::Match,
+                &[a(), Value::string("a"), Value::Number(-4)]
+            )
+            .unwrap()
+            .to_number(),
+            -1
+        );
+        assert_eq!(
+            match_call(
+                MatchKind::Pos,
+                &[a(), Value::string("a"), Value::Number(-4)]
+            )
+            .unwrap()
+            .to_string_value(),
+            "['', -1, -1, -1]"
+        );
+        // A count counts matching items across the list; {start} is an item
+        // index and the returned index is still counted from the first item.
+        let b = || {
+            Value::list(
+                ["a", "b", "c", "b", "d", "b"]
+                    .into_iter()
+                    .map(Value::string)
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            match_call(
+                MatchKind::Match,
+                &[b(), Value::string("b"), Value::Number(2)]
+            )
+            .unwrap()
+            .to_number(),
+            3
+        );
+        assert_eq!(
+            match_call(
+                MatchKind::Match,
+                &[b(), Value::string("b"), Value::Number(2), Value::Number(2)]
+            )
+            .unwrap()
+            .to_number(),
+            5
+        );
+        assert_eq!(
+            match_call(
+                MatchKind::Pos,
+                &[b(), Value::string("b"), Value::Number(2), Value::Number(2)]
+            )
+            .unwrap()
+            .to_string_value(),
+            "['b', 5, 0, 1]"
+        );
+        // matchstr() returns the matching item with its type unchanged.
+        let nums = Value::list(vec![Value::Number(42)]);
+        let found = match_call(MatchKind::Str, &[nums, Value::string("4")]).unwrap();
+        assert!(matches!(found, Value::Number(42)));
+        // matchstrpos() returns the matched text and offsets inside the item.
+        let mixed = Value::list(vec![Value::Number(1), Value::string("__x")]);
+        assert_eq!(
+            match_call(MatchKind::Pos, &[mixed, Value::string("x")])
+                .unwrap()
+                .to_string_value(),
+            "['x', 1, 2, 3]"
+        );
+        // Empty list and no match.
+        let empty = Value::list(Vec::new());
+        assert_eq!(
+            match_call(MatchKind::Match, &[empty.clone(), Value::string("a")])
+                .unwrap()
+                .to_number(),
+            -1
+        );
+        assert_eq!(
+            match_call(MatchKind::Str, &[empty, Value::string("a")])
+                .unwrap()
+                .to_string_value(),
+            ""
+        );
+    }
+
+    #[test]
     fn matchfuzzy_filters_and_orders() {
         let list = Value::list(vec![
             Value::string("hello"),
@@ -1917,6 +2483,32 @@ mod tests {
         .unwrap();
         assert_eq!(result.to_number(), 1);
         assert!(nested.is_dir());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mkdir_failures_raise_e739() {
+        // An empty name is not an error (filepath.c f_mkdir).
+        assert_eq!(hcall("mkdir", &[Value::string("")]).unwrap().to_number(), 0);
+        let base = temp_path("mkdir_err");
+        fs::create_dir_all(&base).unwrap();
+        let base_name = Value::String(base.display().to_string());
+        // Existing directory without "p" fails with E739.
+        let err = hcall("mkdir", std::slice::from_ref(&base_name)).unwrap_err();
+        assert_eq!(err.code, "E739");
+        // With "p" an existing directory is accepted.
+        assert_eq!(
+            hcall("mkdir", &[base_name, Value::string("p")])
+                .unwrap()
+                .to_number(),
+            1
+        );
+        // "p" does not hide a real failure: the path exists as a file.
+        let file = base.join("file");
+        fs::write(&file, b"x").unwrap();
+        let file_name = Value::String(file.display().to_string());
+        let err = hcall("mkdir", &[file_name, Value::string("p")]).unwrap_err();
+        assert_eq!(err.code, "E739");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -2189,6 +2781,70 @@ mod tests {
     fn reduce_empty_without_initial_is_an_error() {
         let result = hcall("reduce", &[Value::list(Vec::new()), Value::string("add")]);
         assert_eq!(result.unwrap_err().code, "E998");
+    }
+
+    #[test]
+    fn reduce_string_iterates_by_base_character() {
+        let join = eval_value("{a, b -> a .. ',' .. b}");
+        // The combining grave accent belongs to "a", so there are 3 items.
+        let reduced = hcall("reduce", &[Value::string("ca\u{0300}t"), join.clone()]).unwrap();
+        assert_eq!(reduced.to_string_value(), "c,a\u{0300},t");
+        // Precomposed letters are each their own base character.
+        let reduced = hcall("reduce", &[Value::string("Åström"), join]).unwrap();
+        assert_eq!(reduced.to_string_value(), "Å,s,t,r,ö,m");
+        // Empty String with an initial value returns the initial value.
+        let concat = eval_value("{a, b -> a .. b}");
+        assert_eq!(
+            hcall("reduce", &[Value::string(""), concat, Value::string("")])
+                .unwrap()
+                .to_string_value(),
+            ""
+        );
+    }
+
+    #[test]
+    fn reduce_error_semantics() {
+        let add = eval_value("{a, b -> a + b}");
+        // Dict/Number inputs -> E1098.
+        let err = hcall(
+            "reduce",
+            &[Value::dict(VimDict::new()), add.clone(), Value::Number(1)],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E1098");
+        let err = hcall("reduce", &[Value::Number(1), add.clone(), Value::Number(1)]).unwrap_err();
+        assert_eq!(err.code, "E1098");
+        // A non-String initial for a String -> E1253.
+        for initial in [
+            Value::Number(1),
+            Value::dict(VimDict::new()),
+            Value::Float(0.5),
+        ] {
+            let err = hcall("reduce", &[Value::string("abc"), add.clone(), initial]).unwrap_err();
+            assert_eq!(err.code, "E1253");
+        }
+        // Empty function name or a null Funcref -> E1132.
+        let err = hcall(
+            "reduce",
+            &[Value::list(vec![Value::Number(1)]), Value::string("")],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E1132");
+        let null_fn = eval_value("test_null_function()");
+        let err = hcall("reduce", &[Value::list(vec![Value::Number(1)]), null_fn]).unwrap_err();
+        assert_eq!(err.code, "E1132");
+        // A non-Number initial for a Blob -> E39 (blob_reduce).
+        let err = hcall(
+            "reduce",
+            &[Value::blob(vec![1]), add.clone(), Value::string("")],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "E39");
+        // Empty String and Blob without an initial -> E998.
+        let err = hcall("reduce", &[Value::string(""), add.clone()]).unwrap_err();
+        assert_eq!(err.code, "E998");
+        let err = hcall("reduce", &[Value::blob(Vec::new()), add]).unwrap_err();
+        assert_eq!(err.code, "E998");
     }
 
     #[test]

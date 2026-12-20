@@ -15,6 +15,9 @@ pub struct Vim9Lambda {
     pub def: Rc<LambdaDef>,
     pub captured: HashMap<String, Value>,
     pub sid: usize,
+    /// Class context where the lambda was defined, so protected members
+    /// remain reachable when the lambda is called later.
+    pub current_class: Option<String>,
 }
 
 /// Runtime state for one class: its definition and static members.

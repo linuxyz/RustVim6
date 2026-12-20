@@ -384,6 +384,16 @@ pub fn set_env(name: &str, value: &str) {
     }
 }
 
+/// Remove an environment variable for this process (used by `:unlet $VAR`).
+#[allow(unsafe_code)]
+pub fn unset_env(name: &str) {
+    // SAFETY: called from the single-threaded editor loop, never while another
+    // thread reads the environment.
+    unsafe {
+        std::env::remove_var(name);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -65,7 +65,7 @@ fn string_arg(value: &Value) -> VimResult<String> {
     match value {
         Value::String(s) => Ok(s.clone()),
         Value::Number(n) => Ok(n.to_string()),
-        Value::Float(f) => Ok(format!("{f}")),
+        Value::Float(f) => Ok(crate::value::format_float(*f)),
         Value::Bool(b) => Ok(if *b { "v:true" } else { "v:false" }.to_string()),
         Value::Null => Ok("v:null".to_string()),
         Value::Funcref(_) => Err(err("E729", "Using a Funcref as a String")),

@@ -14,7 +14,9 @@ use crate::eval::{call_value, eval};
 use crate::expr::parse_expression;
 use crate::func_table::FUNCTIONS;
 use crate::regex_mvp;
-use crate::value::{FuncRef, Value, ValueResult, VimDict, compare_values, tv_equal};
+use crate::value::{
+    FuncRef, Value, ValueResult, VimDict, compare_values, tv_equal, tv_equal_ignore_case,
+};
 
 fn err(code: &'static str, msg: impl Into<String>) -> VimError {
     VimError::new(code, msg.into())
@@ -46,9 +48,7 @@ fn range_count(start: i64, end: i64, stride: i64) -> i128 {
 /// `tv_equal()` with the optional ignore-case flag used by index()/count().
 fn tv_equal_with(a: &Value, b: &Value, ignore_case: bool) -> bool {
     if ignore_case {
-        if let (Value::String(x), Value::String(y)) = (a, b) {
-            return x.to_lowercase() == y.to_lowercase();
-        }
+        return tv_equal_ignore_case(a, b);
     }
     tv_equal(a, b)
 }
@@ -59,6 +59,152 @@ fn ord_from(n: i64) -> std::cmp::Ordering {
         n if n < 0 => std::cmp::Ordering::Less,
         n if n > 0 => std::cmp::Ordering::Greater,
         _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Stable sort of `items` by a fallible key.  Used by sort() for the numeric,
+/// float and default string-order modes, where a bad value is a Vim error
+/// (not an arbitrary fallback order).
+fn sort_values_by_key<T: PartialOrd>(
+    items: &mut Vec<Value>,
+    mut key: impl FnMut(&Value) -> VimResult<T>,
+) -> VimResult<()> {
+    let original = items.clone();
+    let mut keyed = Vec::with_capacity(original.len());
+    for (i, item) in original.iter().enumerate() {
+        keyed.push((i, key(item)?));
+    }
+    keyed.sort_by(|a, b| {
+        a.1.partial_cmp(&b.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
+    *items = keyed
+        .into_iter()
+        .map(|(i, _)| original[i].clone())
+        .collect();
+    Ok(())
+}
+
+fn sort_default_key(v: &Value) -> (u8, String) {
+    match v {
+        Value::String(s) => (0, s.clone()),
+        other => (1, other.to_string_value()),
+    }
+}
+
+fn sort_numeric_key(v: &Value) -> f64 {
+    match v {
+        Value::Number(n) => *n as f64,
+        Value::Float(f) => *f,
+        Value::Bool(b) => i64::from(*b) as f64,
+        // Vim's 'n' mode treats non-numeric values (including Strings) as 0.
+        _ => 0.0,
+    }
+}
+
+fn sort_float_key(v: &Value) -> VimResult<f64> {
+    match v {
+        Value::Float(f) => Ok(*f),
+        Value::Number(n) => Ok(*n as f64),
+        Value::Bool(b) => Ok(i64::from(*b) as f64),
+        Value::String(_) => Err(err("E892", "Using a String as a Float")),
+        other => Err(err(
+            "E891",
+            format!("Using a {} as a Float", other.type_name()),
+        )),
+    }
+}
+
+/// Parse the float prefix Vim's `str2float()` accepts (strtod-like): leading
+/// whitespace/sign, hex integers, inf/nan, a decimal prefix, and an exponent
+/// only when it has digits.  Trailing text is ignored; quote separators are
+/// stripped when {quote} is true.
+fn str2float_vim(text: &str, quote: bool) -> f64 {
+    let t = text.trim_start();
+    let (sign, rest) = if let Some(rest) = t.strip_prefix('-') {
+        (-1.0, rest)
+    } else if let Some(rest) = t.strip_prefix('+') {
+        (1.0, rest)
+    } else {
+        (1.0, t)
+    };
+    let lower = rest.to_ascii_lowercase();
+    if lower.starts_with("inf") {
+        return sign * f64::INFINITY;
+    }
+    if lower.starts_with("nan") {
+        return f64::NAN;
+    }
+    if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        let mut value: u128 = 0;
+        let mut any = false;
+        for c in hex.chars() {
+            if let Some(d) = c.to_digit(16) {
+                any = true;
+                value = value.saturating_mul(16).saturating_add(u128::from(d));
+            } else if quote && c == '\'' {
+                continue;
+            } else {
+                break;
+            }
+        }
+        return if any { sign * value as f64 } else { 0.0 };
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut out = String::new();
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_digit() {
+            out.push(c);
+            seen_digit = true;
+            i += 1;
+        } else if quote && c == '\'' {
+            i += 1;
+        } else if c == '.' && !seen_dot {
+            seen_dot = true;
+            out.push(c);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !seen_digit {
+        return 0.0;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let digits_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > digits_start {
+            out.push('e');
+            out.push_str(&rest[i + 1..j]);
+        }
+    }
+    sign * out.parse::<f64>().unwrap_or(0.0)
+}
+
+fn comparator_with_dict(cmp: &Value, dict: &Value) -> Value {
+    match cmp {
+        Value::Funcref(f) => {
+            let mut copy = (**f).clone();
+            copy.dict = Some(dict.clone());
+            Value::Funcref(Rc::new(copy))
+        }
+        Value::String(name) => {
+            let mut f = FuncRef::new(name.clone());
+            f.dict = Some(dict.clone());
+            Value::Funcref(Rc::new(f))
+        }
+        other => other.clone(),
     }
 }
 
@@ -284,27 +430,80 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
             // For a Number the length of its decimal representation is used
             // (f_len() calls tv_get_string() first, evalfunc.c:7083-7087).
             Value::Number(n) => n.to_string().len() as i64,
-            // Floats/Bools/Specials keep the initial 0 in legacy Vim.
-            _ => 0,
+            other => {
+                return Err(err(
+                    "E701",
+                    format!("Invalid type for len(): {}", other.type_name()),
+                ));
+            }
         })),
         "string" => Ok(Value::String(arg(args, 0).to_repr())),
         "copy" => Ok(shallow_copy(&arg(args, 0))),
-        "deepcopy" => Ok(deep_copy(&arg(args, 0), 0)),
+        "deepcopy" => deep_copy(&arg(args, 0)),
         "function" => {
-            let func_name = sarg(args, 0);
-            let mut f = FuncRef::new(func_name);
-            if let Some(Value::List(partial)) = args.get(1) {
-                f.partial = partial.borrow().clone();
+            let first = arg(args, 0);
+            let mut f = match &first {
+                Value::Funcref(src) => (**src).clone(),
+                other => FuncRef::new(other.to_string_value()),
+            };
+            if f.name.is_empty() {
+                return Err(err("E129", "Function name required"));
+            }
+            match args.get(1) {
+                None | Some(Value::Null) => {}
+                Some(Value::List(partial)) => {
+                    f.partial.extend(partial.borrow().iter().cloned());
+                    if let Some(third) = args.get(2) {
+                        match third {
+                            Value::Dict(_) => f.dict = Some(third.clone()),
+                            _ => return Err(err("E922", "Expected a dict")),
+                        }
+                    }
+                }
+                Some(Value::Dict(_)) => {
+                    if args.len() > 2 {
+                        return Err(err(
+                            "E923",
+                            "Second argument of function() must be a list or a dict",
+                        ));
+                    }
+                    f.dict = Some(args[1].clone());
+                }
+                Some(_) => {
+                    return Err(err(
+                        "E923",
+                        "Second argument of function() must be a list or a dict",
+                    ));
+                }
             }
             Ok(Value::Funcref(Rc::new(f)))
         }
         "call" => {
-            let target = arg(args, 0);
+            let mut target = arg(args, 0);
             let call_args = match arg(args, 1) {
                 Value::List(l) => l.borrow().clone(),
                 Value::Null => Vec::new(),
                 _ => return Err(err("E714", "List required for argument 2")),
             };
+            if let Some(third) = args.get(2) {
+                match third {
+                    Value::Dict(_) => match &target {
+                        Value::Funcref(f) => {
+                            let mut copy = (**f).clone();
+                            copy.dict = Some(third.clone());
+                            target = Value::Funcref(Rc::new(copy));
+                        }
+                        Value::String(name) => {
+                            let mut f = FuncRef::new(name.clone());
+                            f.dict = Some(third.clone());
+                            target = Value::Funcref(Rc::new(f));
+                        }
+                        _ => {}
+                    },
+                    Value::Null => {}
+                    _ => return Err(err("E922", "Expected a dict")),
+                }
+            }
             call_value(&target, call_args, env, host)
         }
         "eval" => {
@@ -328,13 +527,17 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
         "trunc" => Ok(Value::Float(arg(args, 0).to_float()?.trunc())),
         "round" => Ok(Value::Float(arg(args, 0).to_float()?.round())),
         "float2nr" => Ok(Value::Number(arg(args, 0).to_float()? as i64)),
-        "str2float" => Ok(Value::Float(
-            sarg(args, 0).trim().parse::<f64>().unwrap_or(0.0),
-        )),
+        "str2float" => Ok(Value::Float(str2float_vim(
+            &sarg(args, 0),
+            narg(args, 1) != 0,
+        ))),
         "str2nr" => {
             let base = if args.len() > 1 {
                 let b = narg(args, 1);
-                if b == 0 { 10 } else { b as u32 }
+                if !matches!(b, 2 | 8 | 10 | 16) {
+                    return Err(err("E474", "Invalid argument"));
+                }
+                b as u32
             } else {
                 10
             };
@@ -383,11 +586,13 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
         )),
         "nr2char" => {
             let n = narg(args, 0);
-            Ok(Value::String(
+            Ok(Value::String(if n == 0 {
+                String::new()
+            } else {
                 char::from_u32(n as u32)
                     .map(String::from)
-                    .unwrap_or_default(),
-            ))
+                    .unwrap_or_default()
+            }))
         }
 
         // -------------------------------------------------------- strings
@@ -420,6 +625,9 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
             } else {
                 0
             };
+            if start >= hay.len() {
+                return Ok(Value::Number(-1));
+            }
             // Byte index into the string.
             let mut from = start;
             while from <= hay.len() && !hay.is_char_boundary(from) {
@@ -435,12 +643,17 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
         "strridx" => {
             let hay = sarg(args, 0);
             let needle = sarg(args, 1);
-            let limit = if args.len() > 2 {
-                (narg(args, 2).max(0) as usize).min(hay.len())
+            let raw_limit = if args.len() > 2 {
+                narg(args, 2)
             } else {
-                hay.len()
+                hay.len() as i64
             };
-            let mut end = limit;
+            if needle.is_empty() {
+                return Ok(Value::Number(raw_limit.max(0)));
+            }
+            let limit = (raw_limit.max(0) as usize).min(hay.len());
+            // The needle may *start* at `limit` and extend past it.
+            let mut end = limit.saturating_add(needle.len()).min(hay.len());
             while end > 0 && !hay.is_char_boundary(end) {
                 end -= 1;
             }
@@ -450,36 +663,108 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
         }
         "strpart" => {
             let text = sarg(args, 0);
-            let start = narg(args, 1).max(0) as usize;
-            let len = if args.len() > 2 {
-                narg(args, 2).max(0) as usize
+            let chars_mode = args.len() > 3 && narg(args, 3) != 0;
+            let raw_start = narg(args, 1);
+            let mut start = raw_start;
+            let mut len = if args.len() > 2 {
+                narg(args, 2)
             } else {
-                text.len().saturating_sub(start)
+                i64::MAX
             };
-            Ok(Value::String(byte_slice(&text, start, len)))
+            if start < 0 {
+                len = len.saturating_add(start);
+                start = 0;
+            }
+            if len <= 0 {
+                return Ok(Value::String(String::new()));
+            }
+            if chars_mode {
+                let out: String = text
+                    .chars()
+                    .skip(start as usize)
+                    .take(usize::try_from(len).unwrap_or(usize::MAX))
+                    .collect();
+                Ok(Value::String(out))
+            } else if len == i64::MAX {
+                Ok(Value::String(byte_slice(
+                    &text,
+                    start as usize,
+                    text.len().saturating_sub(start as usize),
+                )))
+            } else {
+                Ok(Value::String(byte_slice(
+                    &text,
+                    start as usize,
+                    len as usize,
+                )))
+            }
         }
         "strcharpart" => {
-            let chars: Vec<char> = sarg(args, 0).chars().collect();
-            let start = narg(args, 1).max(0) as usize;
-            let len = if args.len() > 2 {
-                narg(args, 2).max(0) as usize
+            let text = sarg(args, 0);
+            let skipcc = args.len() > 3 && narg(args, 3) != 0;
+            let raw_start = narg(args, 1);
+            let mut start = raw_start;
+            let mut len = if args.len() > 2 {
+                narg(args, 2)
             } else {
-                chars.len()
+                i64::MAX
             };
-            let slice: String = chars.iter().skip(start).take(len).collect();
+            if start < 0 {
+                len = len.saturating_add(start);
+                start = 0;
+            }
+            if len <= 0 {
+                return Ok(Value::String(String::new()));
+            }
+            let units: Vec<String> = if skipcc {
+                let mut units: Vec<String> = Vec::new();
+                for c in text.chars() {
+                    if crate::builtins_s1::is_composing(c) && !units.is_empty() {
+                        if let Some(last) = units.last_mut() {
+                            last.push(c);
+                        }
+                    } else {
+                        units.push(c.to_string());
+                    }
+                }
+                units
+            } else {
+                text.chars().map(String::from).collect()
+            };
+            let slice: String = units
+                .iter()
+                .skip(start as usize)
+                .take(usize::try_from(len).unwrap_or(usize::MAX))
+                .cloned()
+                .collect();
             Ok(Value::String(slice))
         }
         "toupper" => Ok(Value::String(sarg(args, 0).to_uppercase())),
         "tolower" => Ok(Value::String(sarg(args, 0).to_lowercase())),
         "trim" => {
             let text = sarg(args, 0);
-            let mask = if args.len() > 1 {
-                sarg(args, 1)
-            } else {
-                String::new()
+            let mask = match args.get(1) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(Value::List(_)) => {
+                    return Err(err("E730", "Using a List as a String"));
+                }
+                Some(Value::Dict(_)) => {
+                    return Err(err("E731", "Using a Dictionary as a String"));
+                }
+                Some(Value::Blob(_)) => {
+                    return Err(err("E976", "Using a Blob as a String"));
+                }
+                Some(Value::Funcref(_)) => {
+                    return Err(err("E729", "Using a Funcref as a String"));
+                }
+                Some(_) => return Err(err("E475", "Invalid argument: trim()")),
             };
             let dir = if args.len() > 2 { narg(args, 2) } else { 0 };
-            Ok(Value::String(trim_text(&text, &mask, dir)))
+            if !(0..=2).contains(&dir) {
+                return Err(err("E475", "Invalid argument: trim()"));
+            }
+            Ok(Value::String(trim_text(&text, mask, dir)))
         }
         "escape" => {
             let text = sarg(args, 0);
@@ -495,6 +780,9 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
         }
         "fnameescape" => Ok(Value::String(fnameescape(&sarg(args, 0)))),
         "repeat" => {
+            if matches!(arg(args, 1), Value::Float(_)) {
+                return Err(err("E805", "Using a Float as a Number"));
+            }
             let times_n = narg(args, 1);
             if times_n <= 0 {
                 return if matches!(arg(args, 0), Value::List(_)) {
@@ -587,48 +875,9 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
             // plain replacement plus & (whole match) are.
             Ok(Value::String(substitute_text(&text, &pat, &sub, global)))
         }
-        "match" => {
-            let text = sarg(args, 0);
-            let pat = sarg(args, 1);
-            let start = if args.len() > 2 {
-                narg(args, 2).max(0) as usize
-            } else {
-                0
-            };
-            let start = byte_start(&text, start);
-            match regex_mvp::find(&pat, &text[start..], false) {
-                Some((b, _)) => Ok(Value::Number((start + b) as i64)),
-                None => Ok(Value::Number(-1)),
-            }
-        }
-        "matchend" => {
-            let text = sarg(args, 0);
-            let pat = sarg(args, 1);
-            let start = if args.len() > 2 {
-                narg(args, 2).max(0) as usize
-            } else {
-                0
-            };
-            let start = byte_start(&text, start);
-            match regex_mvp::find(&pat, &text[start..], false) {
-                Some((_, e)) => Ok(Value::Number((start + e) as i64)),
-                None => Ok(Value::Number(-1)),
-            }
-        }
-        "matchstr" => {
-            let text = sarg(args, 0);
-            let pat = sarg(args, 1);
-            let start = if args.len() > 2 {
-                narg(args, 2).max(0) as usize
-            } else {
-                0
-            };
-            let start = byte_start(&text, start);
-            match regex_mvp::find(&pat, &text[start..], false) {
-                Some((b, e)) => Ok(Value::String(text[start + b..start + e].to_string())),
-                None => Ok(Value::String(String::new())),
-            }
-        }
+        "match" => crate::builtins_mr::find_some_match(args, crate::builtins_mr::MatchKind::Match),
+        "matchend" => crate::builtins_mr::find_some_match(args, crate::builtins_mr::MatchKind::End),
+        "matchstr" => crate::builtins_mr::find_some_match(args, crate::builtins_mr::MatchKind::Str),
         "printf" => Ok(Value::String(printf(&sarg(args, 0), &args[1..])?)),
 
         // ----------------------------------------------------------- lists
@@ -847,66 +1096,35 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
             };
             // Second argument: a Funcref comparator, or a one-letter how-string
             // ("n" numeric, "N" numbers-in-strings, "f" float, "i" ignore case,
-            // "l" locale) — list.c:2091 parse_sort_uniq_args().
-            match args.get(1).cloned().unwrap_or(Value::Null) {
-                Value::Null => items.sort_by(|a, b| ord_from(compare_values(a, b))),
-                Value::Number(1) => {
-                    items.sort_by(cmp_ignore_case_func);
+            // "l" locale).  The third argument is a dict bound as `self` for a
+            // comparator function; it is not a reverse flag.
+            let self_dict = match args.get(2) {
+                None | Some(Value::Null) => None,
+                Some(Value::Dict(_)) => Some(args[2].clone()),
+                Some(_) => return Err(err("E475", "Invalid argument: sort()")),
+            };
+            let how = args.get(1).cloned().unwrap_or(Value::Null);
+            let mut comparator: Option<Value> = None;
+            match how {
+                Value::Null | Value::Number(0) => {
+                    sort_values_by_key(&mut items, |v| Ok(sort_default_key(v)))?;
                 }
-                Value::Number(0) => items.sort_by(|a, b| ord_from(compare_values(a, b))),
+                Value::Number(1) => items.sort_by(cmp_ignore_case_func),
                 Value::Number(_) => return Err(err("E474", "Invalid argument: sort()")),
-                Value::String(how) => match how.as_str() {
-                    "" => items.sort_by(|a, b| ord_from(compare_values(a, b))),
-                    // "n": numbers in strings compared as doubles (strtod).
-                    "n" => items.sort_by(|a, b| {
-                        let x = a.to_float().unwrap_or(0.0);
-                        let y = b.to_float().unwrap_or(0.0);
-                        x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
-                    }),
-                    // "N": compare as Numbers (tv_get_number).
-                    "N" => items.sort_by_key(|a| a.to_number()),
-                    "f" => items.sort_by(|a, b| {
-                        let x = a.to_float().unwrap_or(0.0);
-                        let y = b.to_float().unwrap_or(0.0);
-                        x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
-                    }),
+                Value::String(ref how) => match how.as_str() {
+                    "" => sort_values_by_key(&mut items, |v| Ok(sort_default_key(v)))?,
+                    "n" => sort_values_by_key(&mut items, |v| Ok(sort_numeric_key(v)))?,
+                    "N" => sort_values_by_key(&mut items, |v| {
+                        if matches!(v, Value::Float(_)) {
+                            return Err(err("E805", "Using a Float as a Number"));
+                        }
+                        Ok(v.to_number())
+                    })?,
+                    "f" => sort_values_by_key(&mut items, sort_float_key)?,
                     "i" | "l" => items.sort_by(cmp_ignore_case_func),
-                    name => {
-                        // Anything else is a comparison function name.
-                        let cmp = Value::string(name);
-                        let mut failed: Option<VimError> = None;
-                        items.sort_by(|a, b| {
-                            let r = call_value(&cmp, vec![a.clone(), b.clone()], env, host);
-                            match r {
-                                Ok(v) => ord_from(v.as_number().unwrap_or(0)),
-                                Err(e) => {
-                                    failed = Some(e);
-                                    std::cmp::Ordering::Equal
-                                }
-                            }
-                        });
-                        if let Some(e) = failed {
-                            return Err(e);
-                        }
-                    }
+                    name => comparator = Some(Value::string(name)),
                 },
-                Value::Funcref(_) => {
-                    let cmp = args.get(1).cloned().unwrap_or(Value::Null);
-                    let mut failed: Option<VimError> = None;
-                    items.sort_by(|a, b| {
-                        let r = call_value(&cmp, vec![a.clone(), b.clone()], env, host);
-                        match r {
-                            Ok(v) => ord_from(v.as_number().unwrap_or(0)),
-                            Err(e) => {
-                                failed = Some(e);
-                                std::cmp::Ordering::Equal
-                            }
-                        }
-                    });
-                    if let Some(e) = failed {
-                        return Err(e);
-                    }
-                }
+                v @ Value::Funcref(_) => comparator = Some(v),
                 other => {
                     return Err(err(
                         "E474",
@@ -914,8 +1132,27 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
                     ));
                 }
             }
-            if args.len() > 2 && narg(args, 2) != 0 {
-                items.reverse();
+            if let Some(mut cmp) = comparator {
+                if let Some(dict) = &self_dict {
+                    cmp = comparator_with_dict(&cmp, dict);
+                }
+                let mut failed: Option<VimError> = None;
+                items.sort_by(|a, b| {
+                    if failed.is_some() {
+                        return std::cmp::Ordering::Equal;
+                    }
+                    let r = call_value(&cmp, vec![a.clone(), b.clone()], env, host);
+                    match r {
+                        Ok(v) => ord_from(v.as_number().unwrap_or(0)),
+                        Err(e) => {
+                            failed = Some(e);
+                            std::cmp::Ordering::Equal
+                        }
+                    }
+                });
+                if let Some(e) = failed {
+                    return Err(e);
+                }
             }
             if let Value::List(l) = &target {
                 *l.borrow_mut() = items;
@@ -967,7 +1204,15 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
             let items = match arg(args, 0) {
                 Value::List(l) => l.borrow().clone(),
                 Value::Dict(d) => d.borrow().iter().map(|(_, v)| v.clone()).collect(),
-                other => return Ok(other),
+                other => {
+                    return Err(err(
+                        "E712",
+                        format!(
+                            "Argument must be a List or Dictionary, not {}",
+                            other.type_name()
+                        ),
+                    ));
+                }
             };
             Ok(items
                 .into_iter()
@@ -978,7 +1223,15 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
             let items = match arg(args, 0) {
                 Value::List(l) => l.borrow().clone(),
                 Value::Dict(d) => d.borrow().iter().map(|(_, v)| v.clone()).collect(),
-                other => return Ok(other),
+                other => {
+                    return Err(err(
+                        "E712",
+                        format!(
+                            "Argument must be a List or Dictionary, not {}",
+                            other.type_name()
+                        ),
+                    ));
+                }
             };
             Ok(items
                 .into_iter()
@@ -1056,21 +1309,76 @@ fn shallow_copy(v: &Value) -> Value {
     }
 }
 
-fn deep_copy(v: &Value, depth: usize) -> Value {
+/// Deep-copy containers while preserving shared references and cycles, like
+/// Vim's copyID table.  The Rc address of an already-copied container maps to
+/// its clone, so a self-referential list copies to a new self-referential
+/// list rather than recursing or losing the alias relationship.
+fn deep_copy(v: &Value) -> VimResult<Value> {
+    let mut copied: std::collections::HashMap<usize, Value> = std::collections::HashMap::new();
+    deep_copy_inner(v, &mut copied, 0)
+}
+
+fn deep_copy_inner(
+    v: &Value,
+    copied: &mut std::collections::HashMap<usize, Value>,
+    depth: usize,
+) -> VimResult<Value> {
     if depth > 100 {
-        return v.clone();
+        return Err(err("E724", "Nested too deeply for deepcopy()"));
     }
     match v {
-        Value::List(l) => Value::list(l.borrow().iter().map(|x| deep_copy(x, depth + 1)).collect()),
-        Value::Dict(d) => {
-            let mut out = VimDict::new();
-            for (k, v) in d.borrow().iter() {
-                out.insert(k.clone(), deep_copy(v, depth + 1));
+        Value::List(list) => {
+            let key = Rc::as_ptr(list) as usize;
+            if let Some(existing) = copied.get(&key) {
+                return Ok(existing.clone());
             }
-            Value::dict(out)
+            let out = Value::list(Vec::new());
+            copied.insert(key, out.clone());
+            let items: Vec<Value> = {
+                let source = list.borrow();
+                let mut items = Vec::with_capacity(source.len());
+                for item in source.iter() {
+                    items.push(deep_copy_inner(item, copied, depth + 1)?);
+                }
+                items
+            };
+            if let Value::List(out_list) = &out {
+                *out_list.borrow_mut() = items;
+            }
+            Ok(out)
         }
-        Value::Blob(b) => Value::blob(b.borrow().clone()),
-        other => other.clone(),
+        Value::Dict(dict) => {
+            let key = Rc::as_ptr(dict) as usize;
+            if let Some(existing) = copied.get(&key) {
+                return Ok(existing.clone());
+            }
+            let out = Value::dict(VimDict::new());
+            copied.insert(key, out.clone());
+            let entries: Vec<(String, Value)> = {
+                let source = dict.borrow();
+                let mut entries = Vec::with_capacity(source.len());
+                for (k, value) in source.iter() {
+                    entries.push((k.clone(), deep_copy_inner(value, copied, depth + 1)?));
+                }
+                entries
+            };
+            if let Value::Dict(out_dict) = &out {
+                for (k, value) in entries {
+                    out_dict.borrow_mut().insert(k, value);
+                }
+            }
+            Ok(out)
+        }
+        Value::Blob(blob) => {
+            let key = Rc::as_ptr(blob) as usize;
+            if let Some(existing) = copied.get(&key) {
+                return Ok(existing.clone());
+            }
+            let out = Value::blob(blob.borrow().clone());
+            copied.insert(key, out.clone());
+            Ok(out)
+        }
+        other => Ok(other.clone()),
     }
 }
 
@@ -1091,26 +1399,17 @@ fn map_filter(is_map: bool, args: &[Value], env: &mut Env, host: &mut dyn Host) 
     };
     let target = arg(args, 0);
     // Apply to a list or dict, collecting into a new container.
-    let mut run = |v: &Value, key: Option<&str>, index: Option<usize>| -> VimResult<Value> {
+    let mut run = |v: &Value, key: Value| -> VimResult<Value> {
         if let Some(f) = &funcref {
             // Vim calls the Funcref with (key, value): the list index or the
             // dictionary key first.
-            let first = match (key, index) {
-                (Some(k), _) => Value::String(k.to_string()),
-                (None, Some(i)) => Value::Number(i as i64),
-                _ => Value::Number(0),
-            };
-            return call_value(f, vec![first, v.clone()], env, host);
+            return call_value(f, vec![key, v.clone()], env, host);
         }
         // String expression form: v:val / v:key are available.
         let saved_val = env.vvars.get("val").cloned();
         let saved_key = env.vvars.get("key").cloned();
         env.vvars.insert("val".to_string(), v.clone());
-        env.vvars.insert(
-            "key".to_string(),
-            key.map(|k| Value::String(k.to_string()))
-                .unwrap_or(Value::Null),
-        );
+        env.vvars.insert("key".to_string(), key);
         let result = parse_expression(expr_src.as_deref().unwrap_or("v:val"))
             .and_then(|e| eval(&e, env, host));
         match saved_val {
@@ -1137,7 +1436,7 @@ fn map_filter(is_map: bool, args: &[Value], env: &mut Env, host: &mut dyn Host) 
             let items = list.borrow().clone();
             let mut out = Vec::with_capacity(items.len());
             for (idx, item) in items.iter().enumerate() {
-                let mapped = run(item, None, Some(idx))?;
+                let mapped = run(item, Value::Number(idx as i64))?;
                 if is_map {
                     out.push(mapped);
                 } else if mapped.truthy() {
@@ -1158,7 +1457,7 @@ fn map_filter(is_map: bool, args: &[Value], env: &mut Env, host: &mut dyn Host) 
                 .collect();
             let mut out = VimDict::new();
             for (k, v) in entries {
-                let mapped = run(&v, Some(&k), None)?;
+                let mapped = run(&v, Value::String(k.clone()))?;
                 if is_map {
                     out.insert(k, mapped);
                 } else if mapped.truthy() {
@@ -1170,10 +1469,36 @@ fn map_filter(is_map: bool, args: &[Value], env: &mut Env, host: &mut dyn Host) 
             env.sync_scope_dict(&target);
             Ok(target)
         }
+        Value::String(text) => {
+            let mut out = String::new();
+            for (idx, ch) in text.chars().enumerate() {
+                let mapped = run(&Value::string(ch.to_string()), Value::Number(idx as i64))?;
+                if is_map {
+                    out.push_str(&mapped.to_string_value());
+                } else if mapped.truthy() {
+                    out.push(ch);
+                }
+            }
+            Ok(Value::String(out))
+        }
+        Value::Blob(blob) => {
+            let bytes = blob.borrow().clone();
+            let mut out = Vec::with_capacity(bytes.len());
+            for (idx, byte) in bytes.iter().enumerate() {
+                let mapped = run(&Value::Number(i64::from(*byte)), Value::Number(idx as i64))?;
+                if is_map {
+                    out.push(mapped.as_number()? as u8);
+                } else if mapped.truthy() {
+                    out.push(*byte);
+                }
+            }
+            *blob.borrow_mut() = out;
+            Ok(target)
+        }
         other => Err(err(
             "E896",
             format!(
-                "Argument of map()/filter() must be a List or Dictionary, not {}",
+                "Argument of map()/filter() must be a List, Dictionary, String or Blob, not {}",
                 other.type_name()
             ),
         )),
@@ -1238,19 +1563,13 @@ fn byte_slice(text: &str, start: usize, len: usize) -> String {
     text[s..e].to_string()
 }
 
-fn byte_start(text: &str, char_idx: usize) -> usize {
-    text.char_indices()
-        .nth(char_idx)
-        .map(|(b, _)| b)
-        .unwrap_or(text.len())
-}
-
-fn trim_text(text: &str, mask: &str, dir: i64) -> String {
+fn trim_text(text: &str, mask: Option<&str>, dir: i64) -> String {
     let is_trim = |c: char| -> bool {
-        if mask.is_empty() {
-            c.is_whitespace()
-        } else {
-            mask.contains(c)
+        match mask {
+            // Vim's default mask is bytes <= space plus no-break space; it is
+            // not Unicode whitespace such as U+2003.
+            None => c <= ' ' || c == '\u{a0}',
+            Some(mask) => !mask.is_empty() && mask.contains(c),
         }
     };
     let mut result = text;
@@ -1713,17 +2032,28 @@ mod tests {
     }
 
     #[test]
-    fn len_counts_bytes_digits_and_zero_for_other_types() {
+    fn len_counts_bytes_and_digits_and_rejects_other_types() {
         // evalfunc.c:7079-7095.
         let mut env = Env::new();
         assert_eq!(run("len('abc')", &mut env).to_number(), 3);
         assert_eq!(run("len('h\u{e9}llo')", &mut env).to_number(), 6);
         assert_eq!(run("len(123)", &mut env).to_number(), 3);
         assert_eq!(run("len(-5)", &mut env).to_number(), 2);
-        assert_eq!(run("len(1.5)", &mut env).to_number(), 0);
-        assert_eq!(run("len(v:true)", &mut env).to_number(), 0);
         assert_eq!(run("len([1, 2])", &mut env).to_number(), 2);
         assert_eq!(run("len({'a': 1})", &mut env).to_number(), 1);
+        for src in [
+            "len(1.5)",
+            "len(v:true)",
+            "len(v:null)",
+            "len(function('strlen'))",
+        ] {
+            let expr = parse_expression(src).unwrap();
+            assert_eq!(
+                eval(&expr, &mut env, &mut NoHost).unwrap_err().code,
+                "E701",
+                "{src}"
+            );
+        }
     }
 
     #[test]

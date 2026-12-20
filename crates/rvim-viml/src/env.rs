@@ -78,6 +78,11 @@ pub struct Env {
     /// be a *live* dictionary: `filter(g:, ...)` or `let g:d = g:` followed by
     /// `let g:d.x = 1` changes the real scope (evalvars.c:3203-3236).
     scope_cache: RefCell<HashMap<ScopeKey, Rc<RefCell<VimDict>>>>,
+    /// Snapshot of each scope dictionary at the last refresh/sync. Comparing
+    /// against it lets sync_scope_dict() apply only the changes made through
+    /// the dictionary, preserving variables added/removed in the real scope
+    /// after an alias like `let d = g:` was taken.
+    scope_baseline: RefCell<HashMap<ScopeKey, VimDict>>,
 }
 
 impl Default for Env {
@@ -101,6 +106,7 @@ impl Env {
             try_depth: 0,
             aborting_func: false,
             scope_cache: RefCell::new(HashMap::new()),
+            scope_baseline: RefCell::new(HashMap::new()),
         };
         env.init_vvars();
         env
@@ -167,6 +173,7 @@ impl Env {
             ("cmdarg", Value::string("")),
             ("cmdbang", Value::Number(0)),
             ("oldfiles", Value::list(Vec::new())),
+            ("errors", Value::list(Vec::new())),
             ("termresponse", Value::string("")),
             ("testing", Value::Number(0)),
             ("dying", Value::Number(0)),
@@ -177,7 +184,7 @@ impl Env {
             ("swapchoice", Value::string("")),
             ("swapcommand", Value::string("")),
             ("servername", Value::string("")),
-            ("versionlong", Value::Number(802)),
+            ("versionlong", Value::Number(8025172)),
             // Vim 9.2 typed null values. They are distinct from v:null in Vim;
             // here they start as the type's empty value so scripts can load.
             ("null_string", Value::String(String::new())),
@@ -255,15 +262,12 @@ impl Env {
             return self.frames.last().and_then(|f| f.locals.get(rest).cloned());
         }
         // Unscoped: function-local, then script, then global. Function
-        // arguments are *not* in scope without the a: prefix (only lambda
-        // parameters are, because Vim adds them to l: as well).
+        // Legacy VimL unscoped names never fall back between scopes: inside
+        // a function they are function-local only, and at script level they
+        // are global only. Script-local variables always need `s:` (and
+        // arguments need `a:`). See evalvars.c find_var_in_ht().
         if let Some(frame) = self.frames.last() {
-            if let Some(v) = frame.locals.get(name) {
-                return Some(v.clone());
-            }
-        }
-        if let Some(v) = self.scripts.get(self.current_sid).and_then(|m| m.get(name)) {
-            return Some(v.clone());
+            return frame.locals.get(name).cloned();
         }
         self.globals.get(name).cloned()
     }
@@ -282,6 +286,7 @@ impl Env {
                     | "count1"
                     | "prevcount"
                     | "dying"
+                    | "errors"
             ) {
                 self.vvars.insert(rest.to_string(), value);
                 return Ok(());
@@ -350,13 +355,14 @@ impl Env {
                 .map(|f| f.locals.remove(rest).is_some())
                 .unwrap_or(false)
         } else {
-            let mut ok = self.globals.remove(name).is_some();
-            if !ok {
-                if let Some(frame) = self.frames.last_mut() {
-                    ok = frame.locals.remove(name).is_some();
-                }
+            // Mirror the lookup scope: an unscoped :unlet inside a function
+            // removes only the local, and must not reach a same-named global.
+            // At script level an unscoped name only refers to a global.
+            if let Some(frame) = self.frames.last_mut() {
+                frame.locals.remove(name).is_some()
+            } else {
+                self.globals.remove(name).is_some()
             }
-            ok
         };
         if !removed {
             return Err(VimError::new("E108", format!("No such variable: {name}")));
@@ -391,6 +397,13 @@ impl Env {
                 .or_insert_with(|| Rc::new(RefCell::new(VimDict::new())))
                 .clone()
         };
+        let fresh = self.scope_entries(key);
+        *rc.borrow_mut() = fresh.clone();
+        self.scope_baseline.borrow_mut().insert(key, fresh);
+        Some(Value::Dict(rc))
+    }
+
+    fn scope_entries(&self, key: ScopeKey) -> VimDict {
         let mut fresh = VimDict::new();
         match key {
             ScopeKey::Global => {
@@ -425,8 +438,7 @@ impl Env {
                 }
             }
         }
-        *rc.borrow_mut() = fresh;
-        Some(Value::Dict(rc))
+        fresh
     }
 
     /// Write a possibly-mutated scope dictionary back into the real variable
@@ -446,8 +458,34 @@ impl Env {
         let Some(key) = key else {
             return;
         };
-        let entries: Vec<(String, Value)> = rc
+        // Start from the real storage, not from the cached dictionary: the
+        // cache may be an old alias while other code has since changed the
+        // scope directly (`let d = g: | let g:b = 2`). Apply only keys whose
+        // value differs from the baseline, plus baseline keys that the alias
+        // deleted.
+        let mut current = self.scope_entries(key);
+        let baseline = self
+            .scope_baseline
             .borrow()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let dict = rc.borrow();
+        for (k, v) in dict.iter() {
+            if baseline
+                .get(k)
+                .is_none_or(|old| !same_scope_binding(old, v))
+            {
+                current.insert(k.clone(), v.clone());
+            }
+        }
+        for k in baseline.keys() {
+            if dict.get(k.as_str()).is_none() {
+                current.remove(&k);
+            }
+        }
+        drop(dict);
+        let entries: Vec<(String, Value)> = current
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
@@ -474,6 +512,23 @@ impl Env {
                 }
             }
         }
+        // Keep the shared dictionary current for every alias and record the
+        // merged state as the new baseline for the next sync.
+        *rc.borrow_mut() = current.clone();
+        self.scope_baseline.borrow_mut().insert(key, current);
+    }
+}
+
+/// Whether a scope-dictionary entry still binds the same value as its baseline.
+/// Containers compare by identity here: replacing `g:a` with a different empty
+/// list through an alias is a real change even though `==` says both are `[]`.
+fn same_scope_binding(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
+        (Value::Dict(a), Value::Dict(b)) => Rc::ptr_eq(a, b),
+        (Value::Blob(a), Value::Blob(b)) => Rc::ptr_eq(a, b),
+        (Value::Funcref(a), Value::Funcref(b)) => Rc::ptr_eq(a, b),
+        _ => old == new,
     }
 }
 
@@ -520,12 +575,35 @@ pub trait Host {
         None
     }
 
+    /// Set an environment variable (`:let $VAR = ...`).
+    fn set_environment(&mut self, _name: &str, _value: &str) -> Option<VimResult<()>> {
+        None
+    }
+
+    /// Set a register (`:let @a = ...`).
+    fn set_register(&mut self, _name: char, _value: &Value) -> Option<VimResult<()>> {
+        None
+    }
+
     /// Call a user-defined or autoload function.
     fn call_user_function(
         &mut self,
         _name: &str,
         _args: Vec<Value>,
         _env: &mut Env,
+    ) -> Option<ValueResult> {
+        None
+    }
+
+    /// Call a legacy function with a dictionary `self` binding.  The host
+    /// uses this for Funcrefs carrying a dict from `function(..., dict)` and
+    /// `call(...)`; the bound dict is not counted as a positional argument.
+    fn call_user_function_with_dict(
+        &mut self,
+        _name: &str,
+        _args: Vec<Value>,
+        _env: &mut Env,
+        _dict: Option<Value>,
     ) -> Option<ValueResult> {
         None
     }
@@ -704,5 +782,85 @@ mod tests {
         assert_eq!(env.get_var("s:v").unwrap().to_number(), 2);
         env.pop_script();
         assert_eq!(env.get_var("s:v").unwrap().to_number(), 1);
+    }
+
+    #[test]
+    fn unscoped_names_do_not_fall_back_between_scopes() {
+        let mut env = Env::new();
+        env.set_var("s:only_script", Value::Number(1)).unwrap();
+        env.set_var("g:only_global", Value::Number(2)).unwrap();
+        // At script level unscoped lookup is global only.
+        assert_eq!(env.get_var("only_global").unwrap().to_number(), 2);
+        assert!(env.get_var("only_script").is_none());
+        // Inside a function unscoped lookup is local only.
+        env.frames.push(Frame::default());
+        assert!(env.get_var("only_global").is_none());
+        assert!(env.get_var("only_script").is_none());
+        env.set_var("only_local", Value::Number(3)).unwrap();
+        assert_eq!(env.get_var("only_local").unwrap().to_number(), 3);
+        assert_eq!(env.get_var("g:only_global").unwrap().to_number(), 2);
+        assert_eq!(env.get_var("s:only_script").unwrap().to_number(), 1);
+        // An unscoped :unlet inside a function removes only the local; the
+        // same-named global must survive (and absent locals must not reach it).
+        env.frames
+            .last_mut()
+            .unwrap()
+            .locals
+            .insert("only_global".into(), Value::Number(9));
+        env.unlet_var("only_global").unwrap();
+        assert_eq!(env.get_var("g:only_global").unwrap().to_number(), 2);
+        assert!(env.get_var("only_global").is_none());
+        assert_eq!(env.unlet_var("only_global").unwrap_err().code, "E108");
+        assert_eq!(env.get_var("g:only_global").unwrap().to_number(), 2);
+    }
+
+    #[test]
+    fn scope_dictionary_alias_merges_with_later_scope_changes() {
+        let mut env = Env::new();
+        env.set_var("g:a", Value::Number(1)).unwrap();
+        // `let d = g:`
+        let g = env.get_var("g:").unwrap();
+        env.set_var("g:d", g.clone()).unwrap();
+        // A later direct write must not be wiped when the alias is mutated.
+        env.set_var("g:b", Value::Number(2)).unwrap();
+        if let Value::Dict(dict) = &g {
+            dict.borrow_mut().insert("c", Value::Number(3));
+            dict.borrow_mut().remove("a");
+        }
+        env.sync_scope_dict(&g);
+        assert_eq!(env.get_var("g:a"), None);
+        assert_eq!(env.get_var("g:b").unwrap().to_number(), 2);
+        assert_eq!(env.get_var("g:c").unwrap().to_number(), 3);
+        assert!(env.get_var("g:d").is_some());
+        // The alias is refreshed too, so later reads see the merged state.
+        let alias = env.get_var("d").unwrap();
+        let Value::Dict(dict) = &alias else {
+            panic!("d should alias g:");
+        };
+        assert_eq!(dict.borrow().get("b").map(Value::to_number), Some(2));
+        assert_eq!(dict.borrow().get("c").map(Value::to_number), Some(3));
+    }
+
+    #[test]
+    fn scope_alias_can_replace_a_container_with_an_equal_new_one() {
+        let mut env = Env::new();
+        let old = Value::list(Vec::new());
+        env.set_var("g:a", old.clone()).unwrap();
+        let g = env.get_var("g:").unwrap();
+        env.set_var("g:d", g.clone()).unwrap();
+        let replacement = Value::list(Vec::new());
+        if let Value::Dict(dict) = &g {
+            dict.borrow_mut().insert("a", replacement.clone());
+        }
+        env.sync_scope_dict(&g);
+        let stored = env.get_var("g:a").unwrap();
+        let (Value::List(x), Value::List(y)) = (&stored, &replacement) else {
+            panic!("expected lists");
+        };
+        assert!(Rc::ptr_eq(x, y), "equal-content replacement was dropped");
+        if let Value::List(x) = &stored {
+            x.borrow_mut().push(Value::Number(1));
+        }
+        assert!(old.to_string_value() == "[]", "old alias should stay empty");
     }
 }

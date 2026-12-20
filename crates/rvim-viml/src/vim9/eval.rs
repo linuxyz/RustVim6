@@ -9,7 +9,7 @@ use rvim_core::{VimError, VimResult};
 
 use crate::env::{Env, Frame, Host};
 use crate::regex_mvp;
-use crate::value::{FuncRef, Value, VimDict, values_equal};
+use crate::value::{FuncRef, Value, VimDict, funcref_equal, values_equal};
 use crate::vim9::ast::*;
 use crate::vim9::parser::{StmtParser, parse_expression_prefix, prepare_lines};
 use crate::vim9::runtime::{ImportBinding, Module, Vim9Lambda, VimClassState, module_key};
@@ -32,6 +32,10 @@ pub struct Ctx {
     pub prefix: String,
     pub types: HashMap<String, Vim9Type>,
     pub script_types: HashMap<String, Vim9Type>,
+    /// Names of const/final locals in the current invocation. Script-level
+    /// constants live in `env.vim9.constants` keyed by script id; keeping
+    /// locals per call avoids leaking a constant flag between invocations.
+    pub constants: HashSet<String>,
     pub at_script_level: bool,
     pub return_type: Vim9Type,
     pub loop_depth: usize,
@@ -47,6 +51,7 @@ impl Ctx {
             prefix: prefix.to_string(),
             types: HashMap::new(),
             script_types: HashMap::new(),
+            constants: HashSet::new(),
             at_script_level,
             return_type: Vim9Type::Any,
             loop_depth: 0,
@@ -96,17 +101,15 @@ pub fn run_script(script: &Vim9Script, env: &mut Env, host: &mut dyn Host) -> Vi
     // Register classes (and their static members) before functions run.
     for class in &script.classes {
         let mut statics = HashMap::new();
-        let mut class_ctx = Ctx::new(script.sid, &script.path, &script.prefix, true);
-        class_ctx.script_types = script_types.clone();
         for member in &class.members {
             if !member.static_member {
                 continue;
             }
-            let value = match &member.default {
-                Some(expr) => eval_expr(expr, &mut class_ctx, env, host)?,
-                None => default_value(Some(&member.ty)),
-            };
-            statics.insert(member.name.clone(), value);
+            // Static initializers run in source order when the :class
+            // statement executes, after earlier script vars are declared.
+            // Register only the typed defaults now so functions/methods can
+            // resolve the class before its statement is reached.
+            statics.insert(member.name.clone(), default_value(Some(&member.ty)));
         }
         let state = Rc::new(VimClassState {
             def: class.clone(),
@@ -490,7 +493,11 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut Ctx, env: &mut Env, host: &mut dyn Host) -> 
             }
             Ok(Flow::Next)
         }
-        Stmt::ClassDef(_) | Stmt::EnumDef(_) | Stmt::TypeAlias(_) => Ok(Flow::Next),
+        Stmt::ClassDef(class) => {
+            initialize_class_statics(class, ctx, env, host)?;
+            Ok(Flow::Next)
+        }
+        Stmt::EnumDef(_) | Stmt::TypeAlias(_) => Ok(Flow::Next),
         Stmt::Import { kind, .. } => {
             handle_import(kind, ctx, env, host)?;
             Ok(Flow::Next)
@@ -498,6 +505,41 @@ fn exec_stmt(stmt: &Stmt, ctx: &mut Ctx, env: &mut Env, host: &mut dyn Host) -> 
         Stmt::Nop => Ok(Flow::Next),
         Stmt::Block(inner) => exec_stmts(inner, ctx, env, host),
     }
+}
+
+/// Evaluate a class's static member initializers when its `:class` statement
+/// is executed. The class itself was registered earlier so methods/imports
+/// can resolve it during the pre-pass. Script variables declared before the
+/// class statement are already initialized here; evaluating initializers in
+/// the pre-pass made them fail with E1001 (and ran side effects too early).
+fn initialize_class_statics(
+    class: &Rc<VimClass>,
+    ctx: &mut Ctx,
+    env: &mut Env,
+    host: &mut dyn Host,
+) -> VimResult<()> {
+    let Some(state) = env.vim9.class(&class.canonical) else {
+        return Ok(());
+    };
+    let saved_class = ctx.current_class.replace(class.canonical.clone());
+    let result = (|| -> VimResult<()> {
+        for member in &class.members {
+            if !member.static_member {
+                continue;
+            }
+            let value = match &member.default {
+                Some(expr) => eval_expr(expr, ctx, env, host)?,
+                None => default_value(Some(&member.ty)),
+            };
+            state
+                .statics
+                .borrow_mut()
+                .insert(member.name.clone(), value);
+        }
+        Ok(())
+    })();
+    ctx.current_class = saved_class;
+    result
 }
 
 fn exec_try(
@@ -660,6 +702,9 @@ fn declare_variable(
             if let Some(ty) = ty {
                 ctx.types.insert(rest.to_string(), ty);
             }
+            if constant {
+                ctx.constants.insert(rest.to_string());
+            }
             return Ok(());
         }
         return Err(unknown_scope(name));
@@ -693,6 +738,9 @@ fn declare_variable(
         frame.locals.insert(name.to_string(), value);
         if let Some(ty) = ty {
             ctx.types.insert(name.to_string(), ty);
+        }
+        if constant {
+            ctx.constants.insert(name.to_string());
         }
         Ok(())
     } else {
@@ -781,6 +829,9 @@ fn assign_target(
                             format!("Cannot set read-only class member: {key}"),
                         ));
                     }
+                    if !value_is(&member.ty, &value) {
+                        return Err(type_mismatch(&member.ty, &value, line));
+                    }
                     class.statics.borrow_mut().insert(key.clone(), value);
                     return Ok(());
                 }
@@ -814,6 +865,9 @@ fn assign_target(
                         format!("Cannot set read-only member: {key}"),
                     ));
                 }
+                if !value_is(&member.ty, &value) {
+                    return Err(type_mismatch(&member.ty, &value, line));
+                }
             }
             match &target_value {
                 Value::Dict(dict) => {
@@ -826,6 +880,18 @@ fn assign_target(
                 )),
             }
         }
+        Expr::Option(name) => match host.option_set(name, &value) {
+            Some(result) => result,
+            None => Err(VimError::new("E113", format!("Unknown option: {name}"))),
+        },
+        Expr::Env(name) => match host.set_environment(name, &value.to_string_value()) {
+            Some(result) => result,
+            None => Err(VimError::new("E15", format!("Cannot set ${name}"))),
+        },
+        Expr::Register(name) => match host.set_register(*name, &value) {
+            Some(result) => result,
+            None => Err(VimError::new("E354", format!("Cannot set @{name}"))),
+        },
         _ => Err(VimError::new(
             "E474",
             format!("Invalid assignment target at line {line}"),
@@ -882,6 +948,12 @@ fn set_variable(
         return Ok(());
     }
     if let Some(rest) = name.strip_prefix("l:") {
+        if ctx.constants.contains(rest) {
+            return Err(VimError::new(
+                "E995",
+                format!("Cannot change constant: l:{rest}"),
+            ));
+        }
         if let Some(frame) = env.frames.last_mut() {
             frame.locals.insert(rest.to_string(), value);
             return Ok(());
@@ -916,11 +988,7 @@ fn set_variable(
         .last()
         .is_some_and(|f| f.locals.contains_key(name))
     {
-        if env
-            .vim9
-            .constants
-            .contains(&format!("{}:{}", ctx.sid, name))
-        {
+        if ctx.constants.contains(name) {
             return Err(VimError::new(
                 "E995",
                 format!("Cannot change constant: {name}"),
@@ -936,18 +1004,26 @@ fn set_variable(
         .get(ctx.sid)
         .is_some_and(|m| m.contains_key(name))
     {
+        if env
+            .vim9
+            .constants
+            .contains(&format!("{}:{}", ctx.sid, name))
+        {
+            return Err(VimError::new(
+                "E995",
+                format!("Cannot change constant: {name}"),
+            ));
+        }
         script_vars_mut(env, ctx.sid).insert(name.to_string(), value);
         return Ok(());
     }
-    if ctx.at_script_level {
-        script_vars_mut(env, ctx.sid).insert(name.to_string(), value);
-        Ok(())
-    } else {
-        Err(VimError::new(
-            "E1001",
-            format!("Variable not found: {name} (line {line})"),
-        ))
-    }
+    // Vim9 requires a declaration before assigning to an unscoped variable;
+    // unlike legacy script, assigning an unknown name at script level does not
+    // create a variable (compiler error E1001/E1100).
+    Err(VimError::new(
+        "E1001",
+        format!("Variable not found: {name} (line {line})"),
+    ))
 }
 
 fn declared_type(name: &str, ctx: &Ctx) -> Option<Vim9Type> {
@@ -1176,6 +1252,7 @@ pub fn eval_expr(
                 def: def.clone(),
                 captured,
                 sid: ctx.sid,
+                current_class: ctx.current_class.clone(),
             };
             Ok(Value::Funcref(Rc::new(FuncRef {
                 name: "<lambda>".to_string(),
@@ -1330,6 +1407,24 @@ fn get_variable(
                     .unwrap_or(Value::Null));
             }
         }
+    }
+    // A function name used as a value is a Funcref (Vim9 resolves def names
+    // in expressions; imports expose the imported function under its alias).
+    let snr = format!("<SNR>{}_{}", ctx.sid, name);
+    if env.vim9.funcs.contains_key(&snr) {
+        return Ok(Value::Funcref(Rc::new(FuncRef::new(snr))));
+    }
+    if !ctx.prefix.is_empty() {
+        let autoload = format!("{}#{}", ctx.prefix, name);
+        if env.vim9.funcs.contains_key(&autoload) {
+            return Ok(Value::Funcref(Rc::new(FuncRef::new(autoload))));
+        }
+    }
+    if env.vim9.funcs.contains_key(name) {
+        return Ok(Value::Funcref(Rc::new(FuncRef::new(name))));
+    }
+    if let Some(ImportBinding::Func(canonical)) = env.vim9.import_binding(ctx.sid, name) {
+        return Ok(Value::Funcref(Rc::new(FuncRef::new(canonical))));
     }
     Err(undefined(name))
 }
@@ -1578,6 +1673,15 @@ fn call_named(
             return crate::eval::call_value(&value.clone(), args, env, host);
         }
     }
+    // Vim9 script-level variables live in the script map, not in legacy's
+    // unscoped lookup (which now correctly only reaches globals at script
+    // level). A script-level Funcref/lambda stored there still has to be
+    // callable by its bare name.
+    if let Some(value) = env.scripts.get(ctx.sid).and_then(|map| map.get(name)) {
+        if matches!(value, Value::Funcref(_) | Value::String(_)) {
+            return crate::eval::call_value(&value.clone(), args, env, host);
+        }
+    }
     if let Some(binding) = env.vim9.import_binding(ctx.sid, name) {
         match binding {
             ImportBinding::Func(canonical) => {
@@ -1663,6 +1767,7 @@ fn new_object(
 ) -> Result<Value, VimError> {
     let mut dict = VimDict::new();
     let mut class_ctx = Ctx::new(class.def.sid, "", "", true);
+    class_ctx.current_class = Some(class.def.canonical.clone());
     class_ctx.script_types = env
         .vim9
         .script_types
@@ -1884,6 +1989,7 @@ pub fn call_vim9_lambda(
         .cloned()
         .unwrap_or_default();
     ctx.return_type = lambda.def.ret.clone();
+    ctx.current_class = lambda.current_class.clone();
     let result = (|| {
         bind_arguments(
             &lambda.def.params,
@@ -2008,23 +2114,18 @@ fn apply_binary(op: &str, left: Value, right: Value, line: usize) -> Result<Valu
                 }
             }
             if matches!((&left, &right), (Value::Float(_), _) | (_, Value::Float(_))) {
+                if base == "%" {
+                    return Err(VimError::new("E804", "Cannot use '%' with Float"));
+                }
                 let a = left.to_float()?;
                 let b = right.to_float()?;
                 let value = match base {
                     "+" => a + b,
                     "-" => a - b,
                     "*" => a * b,
-                    "/" => {
-                        if b == 0.0 {
-                            return Err(VimError::new("E1154", "Divide by zero"));
-                        }
-                        a / b
-                    }
+                    "/" => a / b,
                     _ => {
-                        if b == 0.0 {
-                            return Err(VimError::new("E1154", "Divide by zero"));
-                        }
-                        a % b
+                        return Err(VimError::new("E804", "Cannot use '%' with Float"));
                     }
                 };
                 return Ok(Value::Float(value));
@@ -2143,7 +2244,7 @@ fn identity_equal(left: &Value, right: &Value) -> bool {
         (Value::List(a), Value::List(b)) => Rc::ptr_eq(a, b),
         (Value::Dict(a), Value::Dict(b)) => Rc::ptr_eq(a, b),
         (Value::Blob(a), Value::Blob(b)) => Rc::ptr_eq(a, b),
-        (Value::Funcref(a), Value::Funcref(b)) => Rc::ptr_eq(a, b),
+        (Value::Funcref(a), Value::Funcref(b)) => funcref_equal(a, b),
         (Value::Number(_), Value::Number(_))
         | (Value::Float(_), Value::Float(_))
         | (Value::String(_), Value::String(_))
@@ -2153,48 +2254,91 @@ fn identity_equal(left: &Value, right: &Value) -> bool {
 }
 
 fn equal_with(left: &Value, right: &Value, ignore_case: bool) -> bool {
+    equal_with_depth(left, right, ignore_case, 0)
+}
+
+/// Vim's container comparison gives up past a recursion limit and treats the
+/// remainder as equal; without this bound two distinct self-referential
+/// containers overflow the native stack.
+const MAX_EQUAL_DEPTH: usize = 512;
+
+fn equal_with_depth(left: &Value, right: &Value, ignore_case: bool, depth: usize) -> bool {
+    if depth > MAX_EQUAL_DEPTH {
+        return true;
+    }
     if !ignore_case {
         return strict_equal(left, right);
     }
     match (left, right) {
         (Value::String(a), Value::String(b)) => a.to_lowercase() == b.to_lowercase(),
         (Value::List(a), Value::List(b)) => {
-            let a = a.borrow();
-            let b = b.borrow();
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| equal_with(x, y, true))
-        }
-        (Value::Dict(a), Value::Dict(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return true;
+            }
             let a = a.borrow();
             let b = b.borrow();
             a.len() == b.len()
                 && a.iter()
-                    .all(|(k, v)| b.get(k).is_some_and(|other| equal_with(v, other, true)))
+                    .zip(b.iter())
+                    .all(|(x, y)| equal_with_depth(x, y, true, depth + 1))
         }
-        _ => strict_equal(left, right),
+        (Value::Dict(a), Value::Dict(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return true;
+            }
+            let a = a.borrow();
+            let b = b.borrow();
+            a.len() == b.len()
+                && a.iter().all(|(k, v)| {
+                    b.get(k)
+                        .is_some_and(|other| equal_with_depth(v, other, true, depth + 1))
+                })
+        }
+        _ => strict_equal_depth(left, right, depth),
     }
 }
 
 fn strict_equal(left: &Value, right: &Value) -> bool {
+    strict_equal_depth(left, right, 0)
+}
+
+fn strict_equal_depth(left: &Value, right: &Value, depth: usize) -> bool {
+    if depth > MAX_EQUAL_DEPTH {
+        return true;
+    }
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => a == b,
         (Value::Float(a), Value::Float(b)) => a == b,
+        (Value::Number(a), Value::Float(b)) => (*a as f64) == *b,
+        (Value::Float(a), Value::Number(b)) => *a == (*b as f64),
         (Value::String(a), Value::String(b)) => a == b,
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Null, Value::Null) => true,
         (Value::List(a), Value::List(b)) => {
-            let a = a.borrow();
-            let b = b.borrow();
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| strict_equal(x, y))
-        }
-        (Value::Dict(a), Value::Dict(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return true;
+            }
             let a = a.borrow();
             let b = b.borrow();
             a.len() == b.len()
                 && a.iter()
-                    .all(|(k, v)| b.get(k).is_some_and(|other| strict_equal(v, other)))
+                    .zip(b.iter())
+                    .all(|(x, y)| strict_equal_depth(x, y, depth + 1))
+        }
+        (Value::Dict(a), Value::Dict(b)) => {
+            if Rc::ptr_eq(a, b) {
+                return true;
+            }
+            let a = a.borrow();
+            let b = b.borrow();
+            a.len() == b.len()
+                && a.iter().all(|(k, v)| {
+                    b.get(k)
+                        .is_some_and(|other| strict_equal_depth(v, other, depth + 1))
+                })
         }
         (Value::Blob(a), Value::Blob(b)) => *a.borrow() == *b.borrow(),
-        (Value::Funcref(a), Value::Funcref(b)) => Rc::ptr_eq(a, b),
+        (Value::Funcref(a), Value::Funcref(b)) => funcref_equal(a, b),
         (Value::Number(a), Value::Bool(b)) | (Value::Bool(b), Value::Number(a)) => (*a != 0) == *b,
         _ => false,
     }

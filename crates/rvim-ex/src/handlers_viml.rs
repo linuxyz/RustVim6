@@ -168,36 +168,50 @@ fn compound(op: &str, current: &Value, rhs: &Value) -> VimResult<Value> {
     Ok(match op {
         "+=" => match (current, rhs) {
             (Value::List(a), Value::List(b)) => {
-                let mut out = a.borrow().clone();
-                out.extend(b.borrow().iter().cloned());
-                Value::list(out)
+                // Vim extends the existing list in place: aliases of `a`
+                // observe the appended items. Clone the RHS first so
+                // `let a += a` does not double-borrow the same RefCell.
+                let extra = b.borrow().clone();
+                a.borrow_mut().extend(extra);
+                Value::List(a.clone())
+            }
+            (Value::Blob(a), Value::Blob(b)) => {
+                let extra = b.borrow().clone();
+                a.borrow_mut().extend(extra);
+                Value::Blob(a.clone())
             }
             (Value::Float(_), _) | (_, Value::Float(_)) => {
                 Value::Float(current.to_float()? + rhs.to_float()?)
             }
-            _ => Value::Number(current.as_number()? + rhs.as_number()?),
+            _ => Value::Number(current.as_number()?.wrapping_add(rhs.as_number()?)),
         },
-        "-=" => Value::Number(current.as_number()? - rhs.as_number()?),
-        "*=" => Value::Number(current.as_number()? * rhs.as_number()?),
-        "/=" => {
-            let d = rhs.as_number()?;
-            if d == 0 {
-                return Err(VimError::new(
-                    "E805",
-                    "Attempt to divide by zero".to_string(),
-                ));
+        "-=" => match (current, rhs) {
+            (Value::Float(_), _) | (_, Value::Float(_)) => {
+                Value::Float(current.to_float()? - rhs.to_float()?)
             }
-            Value::Number(current.as_number()? / d)
+            _ => Value::Number(current.as_number()?.wrapping_sub(rhs.as_number()?)),
+        },
+        "*=" => match (current, rhs) {
+            (Value::Float(_), _) | (_, Value::Float(_)) => {
+                Value::Float(current.to_float()? * rhs.to_float()?)
+            }
+            _ => Value::Number(current.as_number()?.wrapping_mul(rhs.as_number()?)),
+        },
+        "/=" => {
+            if matches!((current, rhs), (Value::Float(_), _) | (_, Value::Float(_))) {
+                Value::Float(current.to_float()? / rhs.to_float()?)
+            } else {
+                // Legacy :let /= uses num_divide(): zero gives VARNUM_MAX/MIN,
+                // and MIN / -1 gives VARNUM_MAX instead of panicking.
+                Value::Number(rvim_viml::eval::num_divide(
+                    current.as_number()?,
+                    rhs.as_number()?,
+                ))
+            }
         }
         "%=" => {
             let d = rhs.as_number()?;
-            if d == 0 {
-                return Err(VimError::new(
-                    "E804",
-                    "Attempt to divide by zero".to_string(),
-                ));
-            }
-            Value::Number(current.as_number()? % d)
+            Value::Number(rvim_viml::eval::num_modulus(current.as_number()?, d))
         }
         ".=" => Value::String(format!(
             "{}{}",
@@ -404,7 +418,19 @@ pub fn cmd_unlet(
         if name.is_empty() {
             continue;
         }
-        let result = if let Some(rest) = name.strip_prefix("b:") {
+        let result = if let Some(var) = name.strip_prefix('$') {
+            if var.is_empty() {
+                Err(VimError::new("E15", "Invalid environment variable name"))
+            } else if std::env::var_os(var).is_some() {
+                rvim_termio::unset_env(var);
+                Ok(())
+            } else {
+                Err(VimError::new(
+                    "E108",
+                    format!("No such environment variable: {name}"),
+                ))
+            }
+        } else if let Some(rest) = name.strip_prefix("b:") {
             let bufnr = 0;
             let _ = bufnr;
             let removed = state.bufvars.values_mut().any(|m| m.remove(rest).is_some());

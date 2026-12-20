@@ -605,6 +605,10 @@ pub fn run_command_ctx(
         ed.messages.truncate_history(before);
         if p.bang {
             ed.error_count = before_errors;
+            // A thrown Vim9 value parks its original exception here for the
+            // enclosing try/catch.  :silent! swallowed the error, so that
+            // stale value must not be consumed by the next exception.
+            env.pending_throw = None;
             return Ok(ExOutcome::Continue);
         }
         return out;

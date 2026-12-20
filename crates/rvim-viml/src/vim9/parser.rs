@@ -203,7 +203,7 @@ fn line_keyword(text: &str) -> String {
     let mut word = String::new();
     for c in rest.chars() {
         if c.is_ascii_alphabetic() || c == '!' || c == '_' {
-            word.push(c.to_ascii_lowercase());
+            word.push(c);
         } else {
             break;
         }
@@ -819,23 +819,23 @@ fn find_type_separator(text: &str) -> Option<usize> {
     find_top_level(&text[byte_start..], ':').map(|idx| idx + byte_start)
 }
 
-/// Split on a separator at nesting depth zero, respecting quotes.
+/// Split on a separator at nesting depth zero, respecting quotes.  All
+/// offsets are byte offsets: callers slice the original `&str`, so a char
+/// index would panic (or split in the wrong place) on non-ASCII text.
 pub fn split_top_level(text: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut start = 0usize;
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut it = text.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
         match quote {
             Some(q) => {
                 if c == '\\' && q == '"' {
-                    i += 1;
+                    it.next();
                 } else if c == q {
-                    if q == '\'' && chars.get(i + 1) == Some(&'\'') {
-                        i += 1;
+                    if q == '\'' && it.peek().is_some_and(|(_, next)| *next == '\'') {
+                        it.next();
                     } else {
                         quote = None;
                     }
@@ -852,27 +852,25 @@ pub fn split_top_level(text: &str, sep: char) -> Vec<&str> {
                 _ => {}
             },
         }
-        i += 1;
     }
     out.push(&text[start..]);
     out
 }
 
-/// Find a separator character at top level (outside quotes/brackets).
+/// Find a separator character at top level (outside quotes/brackets).  Returns
+/// a byte offset, like [split_top_level] slices at byte offsets.
 pub fn find_top_level(text: &str, sep: char) -> Option<usize> {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut it = text.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
         match quote {
             Some(q) => {
                 if c == '\\' && q == '"' {
-                    i += 1;
+                    it.next();
                 } else if c == q {
-                    if q == '\'' && chars.get(i + 1) == Some(&'\'') {
-                        i += 1;
+                    if q == '\'' && it.peek().is_some_and(|(_, next)| *next == '\'') {
+                        it.next();
                     } else {
                         quote = None;
                     }
@@ -886,7 +884,6 @@ pub fn find_top_level(text: &str, sep: char) -> Option<usize> {
                 _ => {}
             },
         }
-        i += 1;
     }
     None
 }
@@ -1581,9 +1578,19 @@ impl<'a> StmtParser<'a> {
                         .map_err(|e| add_line(e, line.number))?,
                 ),
                 "type" => {
-                    let stmt = self.parse_type_alias(&line, false)?;
-                    self.pos += 1;
-                    out.push(stmt);
+                    let rest = text_after_keyword(&line.text, "type");
+                    if rest.trim_start().starts_with('(') {
+                        // `type(expr)` is a builtin call, not a type alias.
+                        let stmt = self
+                            .parse_simple(&line)
+                            .map_err(|e| add_line(e, line.number))?;
+                        out.push(stmt);
+                        self.pos += 1;
+                    } else {
+                        let stmt = self.parse_type_alias(&line, false)?;
+                        self.pos += 1;
+                        out.push(stmt);
+                    }
                 }
                 "def" => {
                     let rest = text_after_keyword(&line.text, "def");
@@ -1601,7 +1608,20 @@ impl<'a> StmtParser<'a> {
                         self.pos += 1;
                     }
                 }
-                "func" | "function" => out.push(self.parse_legacy_func(&line, false)?),
+                "func" | "function" => {
+                    let rest = text_after_keyword(&line.text, keyword.as_str());
+                    if rest.trim_start().starts_with('(') || rest.trim().is_empty() {
+                        // `function('len')` is an expression; a bare :function
+                        // lists functions. Only `function Name(...)` is a def.
+                        let stmt = self
+                            .parse_simple(&line)
+                            .map_err(|e| add_line(e, line.number))?;
+                        out.push(stmt);
+                        self.pos += 1;
+                    } else {
+                        out.push(self.parse_legacy_func(&line, false)?);
+                    }
+                }
                 "import" => {
                     self.pos += 1;
                     out.push(parse_import(&line)?);
@@ -1801,10 +1821,18 @@ impl<'a> StmtParser<'a> {
             return self.parse_class(line, false, true, true);
         }
         if rest.starts_with("enum") {
-            return self.parse_enum(line, true);
+            let inner = SourceLine {
+                text: rest.to_string(),
+                number: line.number,
+            };
+            return self.parse_enum(&inner, true);
         }
         if rest.starts_with("type") {
-            let stmt = self.parse_type_alias(line, true)?;
+            let inner = SourceLine {
+                text: rest.to_string(),
+                number: line.number,
+            };
+            let stmt = self.parse_type_alias(&inner, true)?;
             self.pos += 1;
             return Ok(stmt);
         }
@@ -1911,7 +1939,10 @@ impl<'a> StmtParser<'a> {
         self.pos += 1;
         let mut body = Vec::new();
         while self.pos < self.lines.len() {
-            if line_keyword(&self.lines[self.pos].text) == "endfunc" {
+            if matches!(
+                line_keyword(&self.lines[self.pos].text).as_str(),
+                "endfunc" | "endf" | "endfunction"
+            ) {
                 break;
             }
             let text = self.lines[self.pos].text.clone();
@@ -2145,6 +2176,7 @@ impl<'a> StmtParser<'a> {
         self.pos += 1;
         let mut values = Vec::new();
         let mut next_value = 0i64;
+        let mut value_overflow = false;
         for body_line in body {
             let text = body_line.text.trim().trim_start_matches(':').trim();
             if text.is_empty() {
@@ -2154,6 +2186,12 @@ impl<'a> StmtParser<'a> {
                 let part = part.trim();
                 if part.is_empty() {
                     continue;
+                }
+                if value_overflow {
+                    return Err(VimError::new(
+                        "E1418",
+                        "Invalid enum value declaration: overflow",
+                    ));
                 }
                 let (member, explicit) = match find_assignment(part) {
                     Some((lhs, _, rhs)) => (lhs.trim(), Some(rhs.trim())),
@@ -2165,7 +2203,11 @@ impl<'a> StmtParser<'a> {
                     }
                 }
                 values.push((member.to_string(), next_value));
-                next_value += 1;
+                if let Some(value) = next_value.checked_add(1) {
+                    next_value = value;
+                } else {
+                    value_overflow = true; // only an error if another member follows
+                }
             }
         }
         Ok(Stmt::EnumDef(Rc::new(VimEnum {
@@ -2329,7 +2371,7 @@ fn first_word(text: &str) -> String {
     let mut word = String::new();
     for c in text.trim_start().chars() {
         if c.is_alphanumeric() || c == '!' || c == '_' || c == '#' {
-            word.push(c.to_ascii_lowercase());
+            word.push(c);
         } else {
             break;
         }
@@ -2609,7 +2651,13 @@ fn find_assignment(text: &str) -> Option<(&str, String, &str)> {
 fn is_lvalue(expr: &Expr) -> bool {
     matches!(
         expr,
-        Expr::Var(_) | Expr::Index(_, _) | Expr::Attr(_, _) | Expr::Slice(_, _, _)
+        Expr::Var(_)
+            | Expr::Index(_, _)
+            | Expr::Attr(_, _)
+            | Expr::Slice(_, _, _)
+            | Expr::Option(_)
+            | Expr::Env(_)
+            | Expr::Register(_)
     )
 }
 
@@ -2811,5 +2859,81 @@ mod tests {
         assert!(matches!(stmts[0], Stmt::Var { .. }));
         assert!(matches!(stmts[1], Stmt::If { .. }));
         assert!(matches!(stmts[2], Stmt::Def(_)));
+    }
+
+    #[test]
+    fn utf8_defaults_enum_overflow_and_export_decls() {
+        let (_, params, _, _, _) =
+            parse_def_header("def F(a: string = 'é', b: string = 'ü'): string").unwrap();
+        assert_eq!(params.len(), 2);
+        assert_eq!(split_top_level("'é', 'ü'", ','), vec!["'é'", " 'ü'"]);
+
+        let raw: Vec<String> = [
+            "vim9script",
+            "def F(a: string = 'é', b: string = 'ü'): string",
+            "  return a .. b",
+            "enddef",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(parse_script(&raw, "unit.vim", 1, "").is_ok());
+
+        let raw: Vec<String> = [
+            "vim9script",
+            "enum E",
+            "  A = 9223372036854775807,",
+            "  B",
+            "endenum",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            parse_script(&raw, "unit.vim", 1, "").unwrap_err().code,
+            "E1418"
+        );
+
+        let raw: Vec<String> = [
+            "vim9script",
+            "export type MyNum = number",
+            "export enum Color",
+            "  Red,",
+            "  Blue",
+            "endenum",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let script = parse_script(&raw, "unit.vim", 1, "").unwrap();
+        assert!(matches!(script.top[0], Stmt::TypeAlias(_)));
+        assert_eq!(script.enums.len(), 1);
+        assert!(script.enums[0].is_export);
+    }
+
+    #[test]
+    fn keyword_matching_is_case_sensitive_and_builtin_calls_win() {
+        let raw: Vec<String> = [
+            "vim9script",
+            "var CONST = 1",
+            "CONST = 2",
+            "type(1)",
+            "function('min')",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let script = parse_script(&raw, "unit.vim", 1, "").unwrap();
+        assert!(matches!(script.top[0], Stmt::Var { .. }));
+        assert!(matches!(script.top[1], Stmt::Assign { .. }));
+        assert!(matches!(script.top[2], Stmt::ExprStmt { .. }));
+        assert!(matches!(script.top[3], Stmt::ExprStmt { .. }));
+
+        let raw: Vec<String> = ["vim9script", "VAR x = 1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let script = parse_script(&raw, "unit.vim", 1, "").unwrap();
+        assert!(matches!(script.top[0], Stmt::Ex { .. }));
     }
 }

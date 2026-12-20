@@ -369,6 +369,7 @@
 | import | 脚本/autoload/from/命名空间 | ✅ `import './x.vim' as ns`、`import {A,B} from './x.vim'`、`import autoload 'dist/ft.vim'`；无循环 import 检测、无 `import ... as` 重命名冲突诊断 |
 | defcompile | 预编译全部 :def | ⚠️ no-op（函数在 source 时已编译/注册） |
 | :vim9cmd / :def / :var | 全量 | ✅ `:vim9cmd` 执行单行；`:def` 列表；`:var/:const/:final` 走 Vim9 语句 |
+| const / final | 常量只读；final 只禁止重新赋值 | ⚠️ 现在会拒绝脚本/局部常量的重新赋值，但 `const` 容器内容仍未锁定；`g:/b:/w:/t:` 的 const 与 `final` 原地修改也未区分 |
 | assert_fails 的 {lnum}/{context} | 校验错误行号/上下文 | ⚠️ 接受但忽略（未把 SOURCING_LNUM 接入消息发射）；Vim9 官方测试因此有失败项 |
 | 官方测试 | 9.2 test_vim9_* 全量 | ⚠️ 9.2 的 class/enum/interface/typealias/generics 共 322 个 `Test_*`：26 通过（8.1%），123 个执行到结尾；9.2 的 expr/func/script/cmd/assign 尚不能完整 source；口径见 docs/VIM9.md §6 |
 | 性能基准 | 与 Vim 对拍同脚本耗时 | ❌ 未建立基准（AST 解释器预期慢于 Vim 字节码） |

@@ -44,6 +44,10 @@ pub struct Parser {
     pos: usize,
     /// Current expression nesting depth, bounded by [`MAX_EXPR_DEPTH`].
     depth: u32,
+    /// Recursive `parse_expr` entries (ternary branches, parenthesized and
+    /// argument expressions), separately bounded because an infix branch no
+    /// longer holds the postfix depth guard while it parses its operands.
+    call_depth: u32,
 }
 
 /// Maximum expression nesting accepted by the parser.
@@ -67,6 +71,7 @@ impl Parser {
             spans,
             pos: 0,
             depth: 0,
+            call_depth: 0,
         })
     }
 
@@ -132,6 +137,19 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self, min_prec: u8) -> VimResult<Expr> {
+        if self.call_depth >= MAX_EXPR_DEPTH {
+            return Err(VimError::new(
+                "E15",
+                "Invalid expression: too deeply nested".to_string(),
+            ));
+        }
+        self.call_depth += 1;
+        let result = self.parse_expr_inner(min_prec);
+        self.call_depth -= 1;
+        result
+    }
+
+    fn parse_expr_inner(&mut self, min_prec: u8) -> VimResult<Expr> {
         let mut lhs = self.parse_postfix(min_prec)?;
         loop {
             // Infix operators.
@@ -525,12 +543,11 @@ impl Parser {
 
 /// Comparison operators (with optional `#`/`?` case suffix).
 fn is_comparison(op: &str) -> bool {
-    const BASES: &[&str] = &["==", "!=", ">=", "<=", "=~", "!~", "isnot", "is"];
+    const BASES: &[&str] = &["==", "!=", ">", "<", ">=", "<=", "=~", "!~", "isnot", "is"];
     BASES.iter().any(|base| {
         op.strip_prefix(base)
             .is_some_and(|suffix| suffix.is_empty() || suffix == "#" || suffix == "?")
-    }) || op == ">"
-        || op == "<"
+    })
 }
 
 /// Parse a complete expression string.
@@ -692,6 +709,14 @@ mod tests {
         // A realistic nesting depth still parses.
         let src = format!("{}1{}", "(".repeat(20), ")".repeat(20));
         assert!(Parser::new(&src).and_then(|mut p| p.parse_all()).is_ok());
+        // A right-recursive ternary chain bypassed the postfix-only guard and
+        // could exhaust the stack; it must hit the same bounded E15 error.
+        let src = format!("{}0", "1 ? 1 : ".repeat(500));
+        let err = Parser::new(&src)
+            .and_then(|mut p| p.parse_all())
+            .unwrap_err();
+        assert_eq!(err.code, "E15");
+        assert!(err.message.contains("deeply nested"), "{}", err.message);
     }
 
     #[test]
@@ -723,6 +748,15 @@ mod tests {
             }
             other => panic!("expected zero-arg lambda, got {other:?}"),
         }
+        match parse("{a, ... -> a}") {
+            Expr::Lambda {
+                params, varargs, ..
+            } => {
+                assert_eq!(params, vec!["a".to_string()]);
+                assert!(varargs);
+            }
+            other => panic!("expected variadic lambda, got {other:?}"),
+        }
     }
 
     #[test]
@@ -733,6 +767,17 @@ mod tests {
         }
         match parse("x !~# 'foo'") {
             Expr::Binary(op, ..) => assert_eq!(op, "!~#"),
+            other => panic!("got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ordering_operators_accept_case_suffixes() {
+        for src in ["1 ># 0", "1 >? 0", "1 <# 2", "1 <? 2"] {
+            assert!(parse_expression(src).is_ok(), "failed to parse {src}");
+        }
+        match parse("'A' ># 'a'") {
+            Expr::Binary(op, ..) => assert_eq!(op, ">#"),
             other => panic!("got {other:?}"),
         }
     }

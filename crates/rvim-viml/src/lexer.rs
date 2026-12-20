@@ -179,11 +179,16 @@ impl Lexer {
                         Token::Option(name)
                     }
                 }
-                '0' if self.peek_at(1) == Some('z') => {
+                '0' if matches!(self.peek_at(1), Some('z') | Some('Z')) => {
                     self.bump();
                     self.bump();
                     let mut bytes = Vec::new();
                     while let Some(h) = self.peek() {
+                        // Vim accepts dots between blob byte groups: 0z0102.0304.
+                        if h == '.' && self.peek_at(1).is_some_and(|c| c.is_ascii_hexdigit()) {
+                            self.bump();
+                            continue;
+                        }
                         if !h.is_ascii_hexdigit() {
                             break;
                         }
@@ -450,9 +455,9 @@ impl Lexer {
         // Longest-match operator table.
         const OPS: &[&str] = &[
             "==#", "==?", "!=#", "!=?", ">=#", ">=?", "<=#", "<=?", "=~#", "=~?", "!~#", "!~?",
-            ">#", ">?", "<#", "<?", "is#", "is?", "isnot", "&&", "||", "->", "<<", ">>", "+=",
-            "-=", ".=", "..=", "==", "!=", ">=", "<=", "=~", "!~", "is", "..", "+", "-", "*", "/",
-            "%", ".", "!", ">", "<", "=", "~", "?",
+            ">#", ">?", "<#", "<?", "is#", "is?", "isnot", "&&", "||", "->", "...", "<<", ">>",
+            "+=", "-=", ".=", "..=", "==", "!=", ">=", "<=", "=~", "!~", "is", "..", "+", "-", "*",
+            "/", "%", ".", "!", ">", "<", "=", "~", "?",
         ];
         let rest: String = self.chars[self.pos..].iter().collect();
         for op in OPS {

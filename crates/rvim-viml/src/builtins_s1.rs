@@ -204,30 +204,19 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
                 .map(|v| v.to_number())
                 .filter(|n| *n > 0)
                 .unwrap_or(8);
-            let mut col = start_col;
-            for c in text.chars() {
-                if c == '\t' {
-                    col += tabstop - col.rem_euclid(tabstop);
-                } else {
-                    col += char_cells(c);
-                }
-            }
-            Ok(Value::Number(col - start_col))
+            Ok(Value::Number(display_width(&text, start_col, tabstop)))
         }
         "strgetchar" => {
             let text = sarg(args, 0);
             let wanted = narg(args, 1);
-            let mut index = 0i64;
-            for c in text.chars() {
-                if index > 0 && is_composing(c) {
-                    continue;
-                }
-                if index == wanted {
-                    return Ok(Value::Number(c as i64));
-                }
-                index += 1;
-            }
-            Ok(Value::Number(-1))
+            // Composing characters are separate characters for strgetchar()
+            // (strings.c:1193), so a plain character index is all we need.
+            let value = if wanted < 0 {
+                None
+            } else {
+                text.chars().nth(wanted as usize)
+            };
+            Ok(Value::Number(value.map_or(-1, |c| c as i64)))
         }
         "strtrans" => Ok(Value::String(transstr(&sarg(args, 0)))),
 
@@ -497,14 +486,28 @@ fn run_shell(shell: &str, flag: &str, cmd: &str, input: Option<&str>) -> VimResu
     let mut child = command
         .spawn()
         .map_err(|e| err("E379", format!("Cannot run shell: {e}")))?;
-    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
-        // The command may exit without reading all input; Vim feeds a temp
-        // file, so a broken pipe is not an error for us either.
-        let _ = stdin.write_all(data.as_bytes());
+    // Feed stdin from a separate thread while wait_with_output() drains stdout
+    // and stderr. Writing all input before reading any output deadlocks when
+    // both the input and the output are larger than a pipe buffer: the child
+    // blocks writing output while we block writing input. Vim avoids this by
+    // using a temp file for stdin; concurrent draining has the same effect and
+    // also works when the temp directory is not writable.
+    let writer = match (input, child.stdin.take()) {
+        (Some(data), Some(mut stdin)) => {
+            let data = data.to_owned();
+            Some(std::thread::spawn(move || {
+                // The command may exit without reading all input; Vim feeds a
+                // file, so a broken pipe is not an error for us either.
+                let _ = stdin.write_all(data.as_bytes());
+            }))
+        }
+        _ => None,
+    };
+    let wait_result = child.wait_with_output();
+    let output = wait_result.map_err(|e| err("E379", format!("Cannot run shell: {e}")))?;
+    if let Some(writer) = writer {
+        let _ = writer.join();
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| err("E379", format!("Cannot run shell: {e}")))?;
     let mut bytes = output.stdout;
     // Vim's 'shellredir' merges stderr into stdout.
     bytes.extend_from_slice(&output.stderr);
@@ -549,102 +552,179 @@ fn system_list(bytes: &[u8]) -> Vec<String> {
 // simplify()
 // ---------------------------------------------------------------------------
 
+/// Path separator for `simplify()`: Vim's `vim_ispathsep()`, which also treats
+/// ':' as a separator on MS-Windows.
 fn is_path_sep(c: char) -> bool {
-    c == '/' || (cfg!(windows) && c == '\\')
+    c == '/' || (cfg!(windows) && (c == '\\' || c == ':'))
 }
 
 /// Textual simplification of a file name (Vim's `simplify()`).
 ///
-/// Shortcuts/symbolic links are not resolved. `dir/..` is only stripped when
-/// `dir` does not exist as a non-directory entry; that is the same guard Vim
-/// uses to avoid changing the meaning of an erroneous name.
+/// This is a port of `simplify_filename()` (findfile.c:2648): components are
+/// removed in place, duplicate separators are dropped, and `dir/..` is kept
+/// when `dir` exists but stripping it could change the meaning of the name.
+/// Shortcuts/symbolic links are not resolved.
 fn simplify_path(path: &str) -> String {
-    let ends_with_sep = path.chars().last().is_some_and(is_path_sep);
-    let sep = path.chars().find(|c| is_path_sep(*c)).unwrap_or('/');
+    let mut buf: Vec<char> = path.chars().collect();
+    let mut p = 0usize;
+    let mut relative = true;
+    let mut components: i64 = 0;
+    let mut stripping_disabled = false;
 
-    let mut rest = path;
-    let mut prefix = String::new();
-    if cfg!(windows) {
-        let chars: Vec<char> = rest.chars().collect();
-        if chars.len() >= 2 && chars[0].is_ascii_alphabetic() && chars[1] == ':' {
-            prefix.push(chars[0]);
-            prefix.push(':');
-            rest = &rest[2..];
-        }
+    #[cfg(windows)]
+    if buf.len() >= 2 && buf[1] == ':' {
+        // Skip a drive prefix like "C:".
+        p = 2;
     }
 
-    let leading: Vec<char> = rest.chars().take_while(|c| is_path_sep(*c)).collect();
-    let mut root = String::new();
-    if !leading.is_empty() {
-        if cfg!(windows) {
-            root.push(sep);
-        } else if leading.len() == 2 {
-            // Posix: "//path" is unchanged, "///path" is "/path".
-            root.push_str("//");
-        } else {
-            root.push('/');
+    if p < buf.len() && is_path_sep(buf[p]) {
+        relative = false;
+        while p < buf.len() && is_path_sep(buf[p]) {
+            p += 1;
         }
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut start = p;
 
-    let mut stack: Vec<&str> = Vec::new();
-    let mut keep_leading_dot = false;
-    for comp in rest.trim_start_matches(is_path_sep).split(is_path_sep) {
-        if comp.is_empty() {
-            continue;
-        }
-        if comp == "." {
-            if stack.is_empty() && root.is_empty() {
-                keep_leading_dot = true;
-            }
-            continue;
-        }
-        if comp == ".." {
-            if let Some(last) = stack.last() {
-                if *last != ".." && can_strip_component(&prefix, &root, &stack, sep) {
-                    stack.pop();
-                    continue;
+    #[cfg(unix)]
+    if start > 2 {
+        // Posix says that "//path" is unchanged but "///path" is "/path".
+        buf.drain(1..start);
+        p = 1;
+        start = 1;
+    }
+
+    loop {
+        if p < buf.len() && is_path_sep(buf[p]) {
+            // Remove a duplicated separator.
+            buf.remove(p);
+        } else if p < buf.len() && buf[p] == '.' && (p + 1 == buf.len() || is_path_sep(buf[p + 1]))
+        {
+            if p == start && relative {
+                // Keep a single "." or a leading "./".
+                p += 1;
+                if p < buf.len() {
+                    p += 1;
                 }
+            } else {
+                // Strip "./" or ".///"; a trailing "." takes the separator
+                // before it along, unless it is at the start.
+                let mut tail = p + 1;
+                if tail < buf.len() {
+                    while tail < buf.len() && is_path_sep(buf[tail]) {
+                        tail += 1;
+                    }
+                } else if p > start {
+                    p -= 1;
+                }
+                buf.drain(p..tail);
             }
-            stack.push("..");
-            continue;
+        } else if p + 1 < buf.len()
+            && buf[p] == '.'
+            && buf[p + 1] == '.'
+            && (p + 2 == buf.len() || is_path_sep(buf[p + 2]))
+        {
+            // At "..", followed by a separator or the end of the name.
+            let mut tail = p + 2;
+            while tail < buf.len() && is_path_sep(buf[tail]) {
+                tail += 1;
+            }
+            if components > 0 {
+                let mut do_strip = false;
+                let mut strip_at = p;
+                if !stripping_disabled {
+                    // The preceding component is the path up to the separator
+                    // before "..". It is stripped when it does not exist.
+                    let prefix: String = buf[..p.saturating_sub(1)].iter().collect();
+                    #[cfg(unix)]
+                    let exists = std::fs::symlink_metadata(&prefix).is_ok();
+                    #[cfg(not(unix))]
+                    let exists = std::fs::metadata(&prefix).is_ok();
+                    if !exists {
+                        do_strip = true;
+                    }
+                    // Move back to the start of that component.
+                    strip_at = p.saturating_sub(1);
+                    while strip_at > start && !is_path_sep(buf[strip_at - 1]) {
+                        strip_at -= 1;
+                    }
+                    if !do_strip {
+                        // The name with ".." must exist for stripping to be
+                        // safe; otherwise leave the rest of the name alone.
+                        let with_dotdot: String = buf[..tail].iter().collect();
+                        if std::fs::metadata(&with_dotdot).is_ok() {
+                            do_strip = true;
+                        } else {
+                            stripping_disabled = true;
+                        }
+                        #[cfg(unix)]
+                        if do_strip {
+                            use std::os::unix::fs::MetadataExt;
+                            let before = std::fs::metadata(&with_dotdot);
+                            let after = if strip_at == start && relative {
+                                std::fs::metadata(".")
+                            } else {
+                                let stripped: String = buf[..strip_at].iter().collect();
+                                std::fs::metadata(&stripped)
+                            };
+                            let same = match (before, after) {
+                                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                                _ => false,
+                            };
+                            if !same {
+                                do_strip = false;
+                            }
+                        }
+                    }
+                }
+                if !do_strip {
+                    // Skip the ".." and reset the component count.
+                    p = tail;
+                    components = 0;
+                } else {
+                    if strip_at == start && relative && tail > 0 && buf[tail - 1] == '.' {
+                        // Stripping everything would be an error; return ".".
+                        buf.truncate(strip_at);
+                        buf.push('.');
+                        p = strip_at + 1;
+                    } else {
+                        // Also drop the separator before a trailing "..".
+                        let mut strip_pos = strip_at;
+                        if strip_pos > start && tail > 0 && buf[tail - 1] == '.' {
+                            strip_pos -= 1;
+                        }
+                        buf.drain(strip_pos..tail);
+                        p = strip_pos;
+                    }
+                    components -= 1;
+                }
+            } else if p == start && !relative {
+                // A leading "/.." or "/../" is stripped.
+                buf.drain(p..tail);
+            } else {
+                if p == start + 2 && p >= 2 && buf[p - 2] == '.' {
+                    // Strip a leading "./" before "..".
+                    buf.drain(p - 2..p);
+                    tail -= 2;
+                }
+                p = tail;
+            }
+        } else {
+            // A simple path component: skip to the next separator.
+            components += 1;
+            while p < buf.len() && !is_path_sep(buf[p]) {
+                p += 1;
+            }
+            if p < buf.len() {
+                p += 1;
+            }
         }
-        stack.push(comp);
+        if p >= buf.len() {
+            break;
+        }
     }
 
-    let mut out = prefix;
-    out.push_str(&root);
-    if keep_leading_dot {
-        out.push('.');
-        if !stack.is_empty() {
-            out.push(sep);
-        }
-    }
-    for (i, comp) in stack.iter().enumerate() {
-        if i > 0 {
-            out.push(sep);
-        }
-        out.push_str(comp);
-    }
-    if ends_with_sep && !out.is_empty() && !out.ends_with(is_path_sep) {
-        out.push(sep);
-    }
-    out
-}
-
-fn can_strip_component(prefix: &str, root: &str, stack: &[&str], sep: char) -> bool {
-    let mut path = String::from(prefix);
-    path.push_str(root);
-    for (i, comp) in stack.iter().enumerate() {
-        if i > 0 {
-            path.push(sep);
-        }
-        path.push_str(comp);
-    }
-    match std::fs::metadata(&path) {
-        Ok(meta) => meta.is_dir(),
-        // A non-existent component is stripped, matching Vim.
-        Err(_) => true,
-    }
+    buf.into_iter().collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -733,11 +813,24 @@ fn slice_value(target: &Value, start: i64, end: Option<i64>) -> ValueResult {
 }
 
 /// `slice()` on a string: character indexes, `{end}` is exclusive. Composing
-/// characters are counted separately (the project has no composing table for
-/// indexing).
+/// characters are not counted separately: a base character and its following
+/// composing characters form one character (vim9execute.c `string_slice()` /
+/// `char_idx2byte()` advance with `mb_ptr2len()`). A leading run of composing
+/// characters forms one character together with any following composing
+/// characters. Negative indexes count those same characters from the end.
 fn slice_string(text: &str, start: i64, end: Option<i64>) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let len = chars.len() as i64;
+    // Character offsets of each base+composing group.
+    let mut group_starts: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        group_starts.push(i);
+        i += 1;
+        while i < chars.len() && is_composing(chars[i]) {
+            i += 1;
+        }
+    }
+    let len = group_starts.len() as i64;
     let mut s = if start < 0 { len + start } else { start };
     if s < 0 {
         s = 0;
@@ -755,8 +848,11 @@ fn slice_string(text: &str, start: i64, end: Option<i64>) -> String {
     if s >= len || e <= s || e <= 0 {
         return String::new();
     }
-    let e = e.min(len);
-    chars[s as usize..e as usize].iter().collect()
+    let s = s as usize;
+    let e = e as usize;
+    let from = group_starts[s];
+    let to = group_starts.get(e).copied().unwrap_or(chars.len());
+    chars[from..to].iter().collect()
 }
 
 /// `slice()` on a List/Blob: `{end}` is exclusive, negative indexes count from
@@ -841,14 +937,11 @@ pub(crate) fn is_composing(c: char) -> bool {
     )
 }
 
-/// Display cells of one character (0 for composing characters, 2 for the
-/// common double-width ranges).
-pub(crate) fn char_cells(c: char) -> i64 {
-    if is_composing(c) {
-        return 0;
-    }
+/// True for the common East Asian double-width ranges (Vim's utf_char2cells
+/// `doublewidth` table, approximated).
+fn is_wide(c: char) -> bool {
     let u = c as u32;
-    let wide = matches!(
+    matches!(
         u,
         0x1100..=0x115f
             | 0x2e80..=0x303e
@@ -866,15 +959,88 @@ pub(crate) fn char_cells(c: char) -> i64 {
             | 0x1b000..=0x1b2ff
             | 0x1f000..=0x1f9ff
             | 0x20000..=0x3fffd
-    );
-    if wide { 2 } else { 1 }
+    )
+}
+
+/// Display cells of one character for `strwidth()` (Vim's `mb_string2cells()`):
+/// 0 for composing characters (callers skip them after a base character), 2 for
+/// double-width characters and 6 for unprintable characters above 0xff. ASCII
+/// control characters count as one cell here, unlike `strdisplaywidth()`.
+pub(crate) fn char_cells(c: char) -> i64 {
+    if is_composing(c) {
+        return 0;
+    }
+    let u = c as u32;
+    if u < 0x80 {
+        1
+    } else if u < 0xa0 {
+        // U+0080..U+009F are unprintable and shown as <80>..<9f>.
+        4
+    } else if u < 0x100 {
+        1
+    } else if !is_printable(c) {
+        6
+    } else if is_wide(c) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Display cells of one character for `strdisplaywidth()` (Vim's `ptr2cells()`
+/// plus `linetabsize_col()`): control characters, including NL and DEL, are
+/// shown as `^X` and take two cells; U+0080..U+009F and unprintable characters
+/// are shown in `<xx>`/`<xxxx>` form. TAB is expanded by `display_width()`.
+fn display_cells(c: char) -> i64 {
+    let u = c as u32;
+    if u < 0x20 || u == 0x7f {
+        2
+    } else if u < 0x7f {
+        1
+    } else if u < 0xa0 {
+        4
+    } else if u < 0x100 {
+        1
+    } else if !is_printable(c) {
+        6
+    } else if is_wide(c) {
+        2
+    } else {
+        1
+    }
+}
+
+/// `strdisplaywidth()`: display width of `text` starting at column
+/// `start_col`. A character plus any following composing characters advances
+/// the pointer as one unit, so only the base character's cells count. A
+/// leading run of composing characters is itself treated as a base character
+/// (this is what Vim's `mb_ptr2len()` walk does).
+fn display_width(text: &str, start_col: i64, tabstop: i64) -> i64 {
+    let chars: Vec<char> = text.chars().collect();
+    let mut col = start_col;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\t' {
+            // Same expression as Vim's chartabsize(): C '%' keeps the sign,
+            // so a negative start column wraps past the next tab stop.
+            col += tabstop - (col % tabstop);
+        } else {
+            col += display_cells(c);
+        }
+        i += 1;
+        while i < chars.len() && is_composing(chars[i]) {
+            i += 1;
+        }
+    }
+    col - start_col
 }
 
 /// True when Vim's `vim_isprintc()` would consider the character printable.
 fn is_printable(c: char) -> bool {
     let u = c as u32;
     if u < 0x100 {
-        return (0x20..=0x7e).contains(&u) || (0xa1..=0xff).contains(&u);
+        return (0x20..=0x7e).contains(&u) || (0xa0..=0xff).contains(&u);
     }
     !matches!(
         u,
@@ -1110,13 +1276,102 @@ mod tests {
         assert_eq!(ok("simplify", &[Value::string("/")]).to_string_value(), "/");
     }
 
+    #[test]
+    fn simplify_handles_dotdot_and_leading_dot_edge_cases() {
+        let check = |input: &str, expected: &str| {
+            assert_eq!(
+                ok("simplify", &[Value::string(input)]).to_string_value(),
+                expected,
+                "simplify({input:?})"
+            );
+        };
+        check("a/..", ".");
+        check("a/b/..", "a");
+        check("./a/..", ".");
+        check("./a/../b", "./b");
+        check("././a", "./a");
+        check("a/./../b", "b");
+        check("a/b/../../c", "c");
+        check("a/b/../../..", "..");
+        check("/a/..", "/");
+        check("/a/../..", "/");
+        check("/..", "/");
+        check("/../", "/");
+        check("/../a", "/a");
+        check("..//a", "..//a");
+        check(".././a", "../a");
+        check("../a/..", "..");
+        check("../a/../b", "../b");
+        check("a/../../b", "../b");
+        check(".//a", "./a");
+        check(".///a", "./a");
+        check("./..", "..");
+        check("./../a", "../a");
+        check("a/./", "a/");
+        check("a/../", "");
+        check("a/..//", "");
+        check("./", "./");
+        check("./.", ".");
+        check("", "");
+        check("...", "...");
+        check("a/.../b", "a/.../b");
+        check("a/..../..", "a");
+        check("//", "//");
+        check("//a/../b", "//b");
+        check("//a/./b", "//a/b");
+        check("/", "/");
+        check("/a//b", "/a/b");
+        #[cfg(not(windows))]
+        {
+            // Posix says "//path" is unchanged but "///path" is "/path".
+            check("///", "/");
+            check("///a", "/a");
+            check("//a", "//a");
+        }
+        #[cfg(windows)]
+        {
+            // MS-Windows has no Posix slash special case: leading separators
+            // are left alone.
+            check("///", "///");
+            check("///a", "///a");
+            check("//a//b", "//a/b");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn simplify_keeps_windows_drive_prefix() {
-        assert_eq!(
-            ok("simplify", &[Value::string("C:\\zzdir\\..\\file")]).to_string_value(),
-            "C:\\file"
-        );
+        let check = |input: &str, expected: &str| {
+            assert_eq!(
+                ok("simplify", &[Value::string(input)]).to_string_value(),
+                expected,
+                "simplify({input:?})"
+            );
+        };
+        check("C:\\zzdir\\..\\file", "C:\\file");
+        check("C:/zzdir/../file", "C:/file");
+        check("C:\\zzdir/../file", "C:\\file");
+        check("C:\\zzdir/../../file", "C:\\file");
+        check("C:b/../c", "C:c");
+        check("C:/..", "C:/");
+        check("c:", "c:");
+        check("c:.", "c:.");
+        check("c:a/..", "c:.");
+        check("c://a", "c://a");
+        check("1:/a/../b", "1:/b");
+        // Mixed separators keep the original separator at the splice point.
+        check("a/b\\c/../d", "a/b\\d");
+        check("a\\b/c/../d", "a\\b/d");
+        check("a/b\\..\\d", "a/d");
+        check("a\\b/../d", "a\\d");
+        check("a/..\\..\\b", "..\\b");
+        // Windows treats ':' as a path separator (vim_ispathsep).
+        check("a:b/../c", "a:c");
+        check(":a/../b", ":b");
+        check("a::b/../c", "a::c");
+        check("http://a/../b", "http:b");
+        // UNC paths keep their leading double backslash.
+        check("\\\\server\\share\\..\\x", "\\\\server\\x");
     }
 
     #[test]
@@ -1194,6 +1449,51 @@ mod tests {
         assert_eq!(
             ok("slice", &[Value::string("abc"), Value::Number(-9)]).to_string_value(),
             "abc"
+        );
+    }
+
+    #[test]
+    fn slice_strings_do_not_count_composing_characters() {
+        let text = "a\u{301}b";
+        let check = |start: i64, end: Option<i64>, expected: &str| {
+            let mut args = vec![Value::string(text), Value::Number(start)];
+            if let Some(end) = end {
+                args.push(Value::Number(end));
+            }
+            assert_eq!(
+                ok("slice", &args).to_string_value(),
+                expected,
+                "slice({text:?}, {start}, {end:?})"
+            );
+        };
+        // Groups are ["a\u{301}", "b"].
+        check(0, None, "a\u{301}b");
+        check(1, None, "b");
+        check(2, None, "");
+        check(0, Some(1), "a\u{301}");
+        check(0, Some(2), "a\u{301}b");
+        check(1, Some(2), "b");
+        check(0, Some(0), "");
+        check(-1, None, "b");
+        check(-2, None, "a\u{301}b");
+        check(-5, None, "a\u{301}b");
+        check(0, Some(-1), "a\u{301}");
+        check(0, Some(-2), "");
+
+        // A leading composing run is one character together with any
+        // composing marks that follow it.
+        let lead = "\u{301}\u{301}b";
+        assert_eq!(
+            ok("slice", &[Value::string(lead), Value::Number(1)]).to_string_value(),
+            "b"
+        );
+        assert_eq!(
+            ok(
+                "slice",
+                &[Value::string(lead), Value::Number(0), Value::Number(1)]
+            )
+            .to_string_value(),
+            "\u{301}\u{301}"
         );
     }
 
@@ -1354,6 +1654,39 @@ mod tests {
     }
 
     #[test]
+    fn strdisplaywidth_counts_control_characters_as_two_cells() {
+        let width = |text: &str| ok("strdisplaywidth", &[Value::string(text)]).to_number();
+        assert_eq!(width("\u{1}"), 2);
+        assert_eq!(width("\u{1b}"), 2);
+        assert_eq!(width("\n"), 2);
+        assert_eq!(width("\u{7f}"), 2);
+        assert_eq!(width("a\u{1}b"), 4);
+        assert_eq!(width("\u{a0}"), 1);
+        // Tab (8) + control character (2); at column 4 the tab is 4 cells.
+        assert_eq!(width("\t\u{1}"), 10);
+        assert_eq!(
+            ok(
+                "strdisplaywidth",
+                &[Value::string("\t\u{1}"), Value::Number(4)]
+            )
+            .to_number(),
+            6
+        );
+        // Composing characters add no cells after a base character, including
+        // after a control character or a tab, but a leading composing mark is
+        // treated as a base character (as in Vim's mb_ptr2len() walk).
+        assert_eq!(width("\u{1}\u{301}"), 2);
+        assert_eq!(width("\t\u{301}"), 8);
+        assert_eq!(width("\u{301}"), 1);
+        assert_eq!(width("\u{301}a"), 2);
+        // Vim's chartabsize() uses C '%' semantics for a negative column.
+        assert_eq!(
+            ok("strdisplaywidth", &[Value::string("\t"), Value::Number(-1)]).to_number(),
+            9
+        );
+    }
+
+    #[test]
     fn strgetchar_returns_character_codes() {
         assert_eq!(
             ok("strgetchar", &[Value::string("abc"), Value::Number(1)]).to_number(),
@@ -1367,14 +1700,44 @@ mod tests {
             ok("strgetchar", &[Value::string("abc"), Value::Number(-1)]).to_number(),
             -1
         );
-        // The combining accent belongs to "a", so index 1 is "b".
+        assert_eq!(
+            ok("strgetchar", &[Value::string("あいう"), Value::Number(2)]).to_number(),
+            12358
+        );
+        // Composing characters are separate characters for strgetchar().
+        // "a" + COMBINING ACUTE ACCENT + "b": index 1 is the accent, index 2
+        // is "b" (builtin.txt:8888, strings.c:1193).
+        assert_eq!(
+            ok(
+                "strgetchar",
+                &[Value::string("a\u{301}b"), Value::Number(0)]
+            )
+            .to_number(),
+            97
+        );
         assert_eq!(
             ok(
                 "strgetchar",
                 &[Value::string("a\u{301}b"), Value::Number(1)]
             )
             .to_number(),
+            0x301
+        );
+        assert_eq!(
+            ok(
+                "strgetchar",
+                &[Value::string("a\u{301}b"), Value::Number(2)]
+            )
+            .to_number(),
             98
+        );
+        assert_eq!(
+            ok(
+                "strgetchar",
+                &[Value::string("a\u{301}b"), Value::Number(3)]
+            )
+            .to_number(),
+            -1
         );
     }
 
@@ -1400,12 +1763,31 @@ mod tests {
             ok("strtrans", &[Value::string("\u{7f}")]).to_string_value(),
             "^?"
         );
-        // Printable non-ASCII stays as it is; the non-breaking space is not
-        // printable for Vim.
+        // Printable non-ASCII stays as it is. In Vim's UTF-8 chartab U+00A0 is
+        // printable (charset.c:99), so the non-breaking space is kept as-is.
         assert_eq!(ok("strtrans", &[Value::string("é")]).to_string_value(), "é");
         assert_eq!(
             ok("strtrans", &[Value::string("\u{a0}")]).to_string_value(),
-            "<a0>"
+            " "
+        );
+        assert_eq!(
+            ok("strtrans", &[Value::string("\u{ad}")]).to_string_value(),
+            "\u{ad}"
+        );
+        // U+0080..U+009F are unprintable in the UTF-8 chartab and use two hex
+        // digits; other unprintable characters use four.
+        assert_eq!(
+            ok("strtrans", &[Value::string("\u{80}")]).to_string_value(),
+            "<80>"
+        );
+        assert_eq!(
+            ok("strtrans", &[Value::string("\u{200b}")]).to_string_value(),
+            "<200b>"
+        );
+        // Wide characters and composing marks are printable and pass through.
+        assert_eq!(
+            ok("strtrans", &[Value::string("あ\u{301}")]).to_string_value(),
+            "あ\u{301}"
         );
     }
 
@@ -1509,6 +1891,55 @@ mod tests {
         let text = result.to_string_value();
         let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
         assert_eq!(lines, ["a", "b"]);
+    }
+
+    #[test]
+    fn system_handles_large_input_and_output_without_deadlocking() {
+        // Both stdin and stdout are much larger than a pipe buffer, and the
+        // command echoes what it reads, so it writes output before consuming
+        // all input. The old implementation wrote all input before draining
+        // stdout/stderr and deadlocked on exactly this shape.
+        const LINES: usize = 4000;
+        let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+        let mut input = String::with_capacity(LINES * 130);
+        for i in 0..LINES {
+            input.push_str(&format!("{i:05} {}", "x".repeat(120)));
+            input.push_str(newline);
+        }
+        let cmd = if cfg!(windows) {
+            // cmd's findstr echoes matching lines as it reads them.
+            "findstr /R .*"
+        } else {
+            // cat is the classic pass-through filter.
+            "cat"
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let input_for_thread = input.clone();
+        let cmd = cmd.to_string();
+        std::thread::spawn(move || {
+            let mut env = Env::new();
+            let mut host = H;
+            let result = call(
+                "system",
+                &[Value::string(cmd), Value::string(input_for_thread)],
+                &mut env,
+                &mut host,
+            )
+            .expect("system is handled")
+            .expect("system succeeds");
+            let shell_error = env
+                .get_var("v:shell_error")
+                .map(|v| v.to_number())
+                .unwrap_or(-1);
+            let _ = tx.send((result.to_string_value(), shell_error));
+        });
+        let (output, shell_error) = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("system() deadlocked with large input and output");
+        assert_eq!(shell_error, 0);
+        assert_eq!(output.lines().count(), LINES, "output was truncated");
+        assert!(output.contains("00000 xxxx"));
+        assert!(output.contains("03999 xxxx"));
     }
 
     #[test]

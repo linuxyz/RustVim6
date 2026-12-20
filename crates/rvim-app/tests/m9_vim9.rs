@@ -87,6 +87,75 @@ enddef
 }
 
 #[test]
+fn vim9_rejects_assignments_to_constants_and_undeclared_script_vars() {
+    let dir = temp_dir("var_locks");
+    let script_const = write(&dir, "const.vim", "vim9script\nconst x = 1\nx = 2\n");
+    let mut s = Session::new();
+    assert_eq!(s.source(&script_const).unwrap_err().code, "E995");
+
+    let local_const = write(
+        &dir,
+        "local_const.vim",
+        "vim9script\ndef F()\n  const x = 1\n  x = 2\nenddef\ng:r = F()\n",
+    );
+    let mut s = Session::new();
+    assert_eq!(s.source(&local_const).unwrap_err().code, "E995");
+
+    let local_final = write(
+        &dir,
+        "local_final.vim",
+        "vim9script\ndef F()\n  final x = 1\n  x = 2\nenddef\ng:r = F()\n",
+    );
+    let mut s = Session::new();
+    assert_eq!(s.source(&local_final).unwrap_err().code, "E995");
+
+    let undeclared = write(&dir, "undeclared.vim", "vim9script\nx = 1\n");
+    let mut s = Session::new();
+    assert_eq!(s.source(&undeclared).unwrap_err().code, "E1001");
+
+    // A script-level constant with the same name must not lock a function's
+    // own local variable.
+    let shadowed = write(
+        &dir,
+        "shadowed.vim",
+        "vim9script\nconst x = 1\ndef F()\n  var x = 2\n  x = 3\n  return x\nenddef\ng:r = F()\n",
+    );
+    let mut s = Session::new();
+    s.source(&shadowed).unwrap();
+    assert_eq!(number(&s, "r"), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vim9_handles_option_env_register_lvalues() {
+    let dir = temp_dir("lvalues");
+    let env_name = format!("RVIM_M9_ENV_{}", std::process::id());
+    let path = write(
+        &dir,
+        "lvalues.vim",
+        &format!(
+            r#"vim9script
+&tabstop = 7
+var ts = &tabstop
+${env_name} = 'env-ok'
+var env = ${env_name}
+@a = 'reg-ok'
+var reg = @a
+g:ts = ts
+g:env_value = env
+g:reg_value = reg
+"#,
+        ),
+    );
+    let mut s = Session::new();
+    s.source(&path).unwrap();
+    assert_eq!(number(&s, "ts"), 7);
+    assert_eq!(global(&s, "env_value").unwrap().to_string_value(), "env-ok");
+    assert_eq!(global(&s, "reg_value").unwrap().to_string_value(), "reg-ok");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn vim9_control_flow_collections_and_lambdas() {
     let dir = temp_dir("flow");
     let path = write(
@@ -312,6 +381,54 @@ g:n_object = typename(c)
 }
 
 #[test]
+fn vim9_static_initializers_see_earlier_script_variables() {
+    let dir = temp_dir("static_init");
+    let path = write(
+        &dir,
+        "static_init.vim",
+        r#"vim9script
+var base = 5
+class Counter
+  static var first = base + 1
+  static var second = first + 1
+endclass
+g:first = Counter.first
+g:second = Counter.second
+"#,
+    );
+    let mut s = Session::new();
+    s.source(&path).unwrap();
+    assert_eq!(number(&s, "first"), 6);
+    assert_eq!(number(&s, "second"), 7);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vim9_lambda_keeps_enclosing_class_access() {
+    let dir = temp_dir("class_lambda");
+    let path = write(
+        &dir,
+        "class_lambda.vim",
+        r#"vim9script
+class C
+  var _x: number = 5
+  def Get(): func
+    var F = () => this._x
+    return F
+  enddef
+endclass
+var c = C.new()
+var f = c.Get()
+g:value = f()
+"#,
+    );
+    let mut s = Session::new();
+    s.source(&path).unwrap();
+    assert_eq!(number(&s, "value"), 5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn vim9_enums_and_type_aliases() {
     let dir = temp_dir("enum");
     let path = write(
@@ -388,7 +505,12 @@ fn official_vim9_expression_subset_runs() {
     let result = s.source(&file);
     std::env::set_current_dir(previous).unwrap();
     result.unwrap();
-    assert_eq!(s.report.error_count, 0);
+    assert_eq!(
+        s.report.error_count,
+        0,
+        "official expression test reported: {}",
+        s.message_history().join("\n")
+    );
 
     // These Test_ functions are part of the subset that passes cleanly; each
     // one runs many assertions through v:errors.

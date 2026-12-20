@@ -749,6 +749,36 @@ impl Host for ExHost<'_> {
         Some(self.ed.options.set(name, opt))
     }
 
+    fn set_environment(&mut self, name: &str, value: &str) -> Option<rvim_core::VimResult<()>> {
+        rvim_termio::set_env(name, value);
+        Some(Ok(()))
+    }
+
+    fn host_register(&mut self, name: char) -> Option<rvim_viml::value::ValueResult> {
+        Some(Ok(match self.ed.registers.get(name) {
+            Some(register) => Value::String(register.text.clone()),
+            None => Value::String(String::new()),
+        }))
+    }
+
+    fn set_register(&mut self, name: char, value: &Value) -> Option<rvim_core::VimResult<()>> {
+        let register = match value {
+            Value::List(items) => {
+                let mut text = items
+                    .borrow()
+                    .iter()
+                    .map(Value::to_string_value)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                text.push('\n');
+                rvim_editor::Register::linewise(text)
+            }
+            other => rvim_editor::Register::charwise(other.to_string_value()),
+        };
+        self.ed.registers.put(name, register);
+        Some(Ok(()))
+    }
+
     fn buffer_var_get(&mut self, name: &str) -> Option<Value> {
         let bufnr = self.ed.current_bufnr();
         self.state
@@ -793,9 +823,19 @@ impl Host for ExHost<'_> {
         args: Vec<Value>,
         env: &mut Env,
     ) -> Option<rvim_viml::value::ValueResult> {
+        self.call_user_function_with_dict(name, args, env, None)
+    }
+
+    fn call_user_function_with_dict(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        env: &mut Env,
+        dict: Option<Value>,
+    ) -> Option<rvim_viml::value::ValueResult> {
         let resolved = resolve_function_name(name, self.state, env.current_sid);
         if let Some(func) = self.state.funcs.get(&resolved).cloned() {
-            return Some(call_user_func(self.ed, env, self.state, &func, args));
+            return Some(call_user_func(self.ed, env, self.state, &func, args, dict));
         }
         // Vim9 functions (M9) are looked up by canonical name; an unexported
         // function of the current script is reached through <SNR>.
@@ -812,6 +852,7 @@ impl Host for ExHost<'_> {
                     self.state,
                     &func,
                     args.clone(),
+                    dict,
                 ));
             }
             if let Some(result) = self.call_vim9_named(name, args, env) {
@@ -1468,6 +1509,13 @@ pub fn assign_var(
         ed.registers.put(name, register);
         return Ok(());
     }
+    if let Some(name) = target.strip_prefix('$') {
+        if name.is_empty() {
+            return Err(VimError::new("E15", "Invalid environment variable name"));
+        }
+        rvim_termio::set_env(name, &value.to_string_value());
+        return Ok(());
+    }
     if let Some(rest) = target.strip_prefix("b:") {
         if let Some(v) = state
             .bufvars
@@ -1655,6 +1703,7 @@ pub fn call_user_func(
     state: &mut ScriptState,
     func: &UserFunc,
     args: Vec<Value>,
+    self_dict: Option<Value>,
 ) -> VimResult<Value> {
     // funcdepth_increment() refuses the call once the depth reaches
     // 'maxfuncdepth' (userfunc.c:2536-2544).
@@ -1680,6 +1729,12 @@ pub fn call_user_func(
         return Err(VimError::new(
             "E118",
             format!("Too many arguments for function: {}", func.name),
+        ));
+    }
+    if func.dict.is_some() && self_dict.is_none() {
+        return Err(VimError::new(
+            "E725",
+            format!("Calling dict function without Dictionary: {}", func.name),
         ));
     }
     // Vim always provides a:firstline / a:lastline: the call range, or the
@@ -1719,10 +1774,8 @@ pub fn call_user_func(
     }
     if let Some(dict_name) = &func.dict {
         let _ = dict_name;
-        if let Some(Value::Dict(d)) = args.first() {
-            frame
-                .locals
-                .insert("self".to_string(), Value::Dict(d.clone()));
+        if let Some(dict) = self_dict {
+            frame.locals.insert("self".to_string(), dict);
         }
     }
     env.frames.push(frame);

@@ -6,7 +6,10 @@ use crate::builtins;
 use crate::env::{Env, Host};
 use crate::expr::Expr;
 use crate::regex_mvp;
-use crate::value::{FuncRef, Lambda, Value, ValueResult, VimDict, compare_values, values_equal};
+use crate::value::{
+    FuncRef, Lambda, Value, ValueResult, VimDict, compare_values, funcref_equal,
+    tv_equal_ignore_case, values_equal,
+};
 
 /// Evaluate an expression.
 pub fn eval(expr: &Expr, env: &mut Env, host: &mut dyn Host) -> ValueResult {
@@ -98,7 +101,17 @@ pub fn eval(expr: &Expr, env: &mut Env, host: &mut dyn Host) -> ValueResult {
                         VimError::new("E716", format!("Key not present in Dictionary: \"{name}\""))
                     })?;
                     let values = eval_args(args, env, host)?;
-                    return call_value(&member, values, env, host);
+                    // A dict member call supplies the dictionary as `self`
+                    // for functions declared with the `dict` attribute.
+                    let target = match &member {
+                        Value::Funcref(f) if f.dict.is_none() => {
+                            let mut copy = (**f).clone();
+                            copy.dict = Some(base.clone());
+                            Value::Funcref(std::rc::Rc::new(copy))
+                        }
+                        _ => member,
+                    };
+                    return call_value(&target, values, env, host);
                 }
                 let values = eval_args(args, env, host)?;
                 let rhs = call_function(name, values, env, host)?;
@@ -287,7 +300,7 @@ fn pattern_has_smartcase_upper(pattern: &str) -> bool {
 
 /// `num_divide()` (eval.c). Division by zero is not an error. `VARNUM_MIN / -1`
 /// does not fit in a number; Rust would panic on that overflow.
-pub(crate) fn num_divide(dividend: i64, divisor: i64) -> i64 {
+pub fn num_divide(dividend: i64, divisor: i64) -> i64 {
     if divisor == 0 {
         if dividend == 0 {
             i64::MIN
@@ -305,7 +318,7 @@ pub(crate) fn num_divide(dividend: i64, divisor: i64) -> i64 {
 
 /// `num_modulus()`. A zero divisor is 0. `VARNUM_MIN % -1` is the remainder 0;
 /// the overflowing quotient must not be evaluated.
-pub(crate) fn num_modulus(dividend: i64, divisor: i64) -> i64 {
+pub fn num_modulus(dividend: i64, divisor: i64) -> i64 {
     if divisor == 0 || (dividend == i64::MIN && divisor == -1) {
         0
     } else {
@@ -339,6 +352,20 @@ fn eval_binary(
 
     // Regex match operators.
     if base == "=~" || base == "!~" {
+        if let Some(err) = comparison_container_mismatch(&left, &right) {
+            return Err(err);
+        }
+        if matches!(
+            left,
+            Value::List(_) | Value::Dict(_) | Value::Blob(_) | Value::Funcref(_)
+        ) || matches!(
+            right,
+            Value::List(_) | Value::Dict(_) | Value::Blob(_) | Value::Funcref(_)
+        ) {
+            if let Some(err) = invalid_ordering(&left, &right) {
+                return Err(err);
+            }
+        }
         let pattern = right.to_string_value();
         let ignore_case = regex_ignore_case(host, op, &pattern);
         let text = left.to_string_value();
@@ -356,11 +383,17 @@ fn eval_binary(
 
     match base {
         // "." and the 8.2 ".." alias both concatenate (eval.c:3143-3144).
-        "." | ".." => Ok(Value::String(format!(
-            "{}{}",
-            left.to_string_value(),
-            right.to_string_value()
-        ))),
+        "." | ".." => {
+            if let Some(err) = concat_operand_error(&left).or_else(|| concat_operand_error(&right))
+            {
+                return Err(err);
+            }
+            Ok(Value::String(format!(
+                "{}{}",
+                left.to_string_value(),
+                right.to_string_value()
+            )))
+        }
         "+" => match (&left, &right) {
             (Value::List(a), Value::List(b)) => {
                 let mut out = a.borrow().clone();
@@ -414,6 +447,13 @@ fn eval_binary(
             // (typval.c typval_compare(): E692/E736/E978/E694).
             if base != "==" && base != "!=" {
                 if let Some(err) = invalid_ordering(&left, &right) {
+                    return Err(err);
+                }
+            } else if !matches!(left, Value::Null) && !matches!(right, Value::Null) {
+                // Vim reports E691/E735/E977 for container-vs-other-type
+                // equality instead of silently returning 0.  `v:null == []`
+                // remains the documented null special case (returns 0).
+                if let Some(err) = comparison_container_mismatch(&left, &right) {
                     return Err(err);
                 }
             }
@@ -481,7 +521,7 @@ fn identity_equal(a: &Value, b: &Value) -> bool {
         (Value::List(x), Value::List(y)) => std::rc::Rc::ptr_eq(x, y),
         (Value::Dict(x), Value::Dict(y)) => std::rc::Rc::ptr_eq(x, y),
         (Value::Blob(x), Value::Blob(y)) => std::rc::Rc::ptr_eq(x, y),
-        (Value::Funcref(x), Value::Funcref(y)) => x.name == y.name && x.partial == y.partial,
+        (Value::Funcref(x), Value::Funcref(y)) => funcref_equal(x, y),
         _ => values_equal(a, b, 0),
     }
 }
@@ -501,10 +541,50 @@ fn invalid_ordering(a: &Value, b: &Value) -> Option<VimError> {
     ))
 }
 
+/// Concat operators accept String/Number/Float operands; containers and
+/// Funcrefs are an error rather than being rendered with `string()`.
+fn concat_operand_error(value: &Value) -> Option<VimError> {
+    let (code, name) = match value {
+        Value::List(_) => ("E730", "List"),
+        Value::Dict(_) => ("E731", "Dictionary"),
+        Value::Blob(_) => ("E976", "Blob"),
+        Value::Funcref(_) => ("E729", "Funcref"),
+        _ => return None,
+    };
+    Some(VimError::new(code, format!("Using a {name} as a String")))
+}
+
+/// Equality/regex type mismatch for containers (same-type containers are
+/// handled by their normal content or invalid-operation paths).
+fn comparison_container_mismatch(a: &Value, b: &Value) -> Option<VimError> {
+    let (code, name) = match (a, b) {
+        (Value::List(_), Value::List(_)) => return None,
+        (Value::Dict(_), Value::Dict(_)) | (Value::Blob(_), Value::Blob(_)) => return None,
+        (Value::Blob(_), _) | (_, Value::Blob(_)) => ("E977", "Blob"),
+        (Value::List(_), _) | (_, Value::List(_)) => ("E691", "List"),
+        (Value::Dict(_), _) | (_, Value::Dict(_)) => ("E735", "Dictionary"),
+        _ => return None,
+    };
+    Some(VimError::new(
+        code,
+        format!("Can only compare {name} with {name}"),
+    ))
+}
+
 fn values_equal_with(left: &Value, right: &Value, ignore_case: bool) -> bool {
     if ignore_case {
-        if let (Value::String(a), Value::String(b)) = (left, right) {
-            return a.to_lowercase() == b.to_lowercase();
+        match (left, right) {
+            (Value::String(a), Value::String(b)) => {
+                return a.to_lowercase() == b.to_lowercase();
+            }
+            (Value::List(_), Value::List(_))
+            | (Value::Dict(_), Value::Dict(_))
+            | (Value::Blob(_), Value::Blob(_)) => {
+                // Vim's tv_equal() applies the case flag recursively to
+                // container elements; it remains type-strict inside them.
+                return tv_equal_ignore_case(left, right);
+            }
+            _ => {}
         }
     }
     values_equal(left, right, 0)
@@ -696,6 +776,13 @@ pub fn call_value(
             }
             let mut all = f.partial.clone();
             all.append(&mut args);
+            if let Some(dict) = &f.dict {
+                if let Some(result) =
+                    host.call_user_function_with_dict(&f.name, all.clone(), env, Some(dict.clone()))
+                {
+                    return result;
+                }
+            }
             call_function(&f.name, all, env, host)
         }
         Value::String(name) => call_function(name, args, env, host),
@@ -712,6 +799,17 @@ fn call_lambda(
     env: &mut Env,
     host: &mut dyn Host,
 ) -> ValueResult {
+    // Unlike a missing optional argument in `:function` with defaults, a
+    // lambda parameter without `...` is required (userfunc.c E119 check).
+    if args.len() < lambda.params.len() {
+        return Err(VimError::new(
+            "E119",
+            format!(
+                "Not enough arguments for function: <lambda>: expected {}",
+                lambda.params.len()
+            ),
+        ));
+    }
     let mut frame = crate::env::Frame {
         args: std::collections::HashMap::new(),
         locals: lambda.captured.clone(),
@@ -719,9 +817,8 @@ fn call_lambda(
     };
     for (i, param) in lambda.params.iter().enumerate() {
         let value = args.get(i).cloned().unwrap_or(Value::Null);
-        frame.args.insert(param.clone(), value.clone());
-        // Lambda parameters are also visible without the a: prefix: Vim adds
-        // them to the l: scope as well (userfunc.c:2767-2773 addlocal).
+        // Legacy lambda parameters are locals only; `a:name` is not created
+        // (Vim's addlocal path; only numeric a:1... are extra arguments).
         frame.locals.insert(param.clone(), value);
     }
     let extra = args.len().saturating_sub(lambda.params.len());
@@ -732,19 +829,12 @@ fn call_lambda(
         "000".to_string(),
         Value::list(args.iter().skip(lambda.params.len()).cloned().collect()),
     );
-    // Only varargs get numeric a:1..a:N keys; named parameters are addressed by
-    // name (userfunc.c:2769-2771).
+    // Extra arguments are a:1..a:N (counting from the first extra argument).
+    // Legacy lambdas accept extras even without a `...` parameter.
     for (i, value) in args.iter().enumerate().skip(lambda.params.len()) {
-        frame.args.insert((i + 1).to_string(), value.clone());
-    }
-    if !lambda.varargs && args.len() > lambda.params.len() {
-        return Err(VimError::new(
-            "E118",
-            format!(
-                "Too many arguments for <lambda>: expected {}",
-                lambda.params.len()
-            ),
-        ));
+        frame
+            .args
+            .insert((i - lambda.params.len() + 1).to_string(), value.clone());
     }
     // funcdepth_increment() rejects the call when the depth is already at
     // 'maxfuncdepth' (userfunc.c:2536-2544).
@@ -880,5 +970,64 @@ mod tests {
         assert_eq!(ev_opt("'abc' =~? 'ABC'", true, true).to_number(), 1);
         assert_eq!(ev_opt("'ABC' =~# 'abc'", true, false).to_number(), 0);
         assert_eq!(ev_opt(r"'abc' =~ '\cABC'", true, true).to_number(), 1);
+    }
+
+    #[test]
+    fn case_insensitive_comparison_is_recursive_in_containers() {
+        assert_eq!(ev("['A'] ==? ['a']").to_number(), 1);
+        assert_eq!(ev("{'k': 'A'} ==? {'k': 'a'}").to_number(), 1);
+        assert_eq!(ev("['A'] ==# ['a']").to_number(), 0);
+        // tv_equal() stays type-strict for container elements.
+        assert_eq!(ev("['1'] ==? [1]").to_number(), 0);
+    }
+
+    #[test]
+    fn container_operators_report_vim_type_errors() {
+        for (src, code) in [
+            ("[1] . 'x'", "E730"),
+            ("'x' . [1]", "E730"),
+            ("[1] =~ 'x'", "E691"),
+            ("'x' =~ [1]", "E691"),
+            ("[1] =~ [1]", "E692"),
+            ("[1] == 1", "E691"),
+            ("{'a': 1} == 1", "E735"),
+            ("0z01 == 1", "E977"),
+            ("0z01 .. 'x'", "E976"),
+        ] {
+            let mut env = Env::new();
+            let expr = crate::expr::parse_expression(src).unwrap();
+            let err = eval(&expr, &mut env, &mut NoHost).unwrap_err();
+            assert_eq!(err.code, code, "{src}: {}", err.message);
+        }
+        assert_eq!(ev("v:null == []").to_number(), 0);
+    }
+
+    #[test]
+    fn separately_created_lambdas_are_distinct_funcrefs() {
+        assert_eq!(ev("{-> 1} == {-> 1}").to_number(), 0);
+        assert_eq!(ev("{-> 1} is {-> 1}").to_number(), 0);
+        let mut env = Env::new();
+        let expr = crate::expr::parse_expression("{-> 1}").unwrap();
+        let f = eval(&expr, &mut env, &mut NoHost).unwrap();
+        env.set_var("g:F", f.clone()).unwrap();
+        env.set_var("g:G", f).unwrap();
+        assert_eq!(ev_global("g:F == g:F", &mut env), 1);
+        assert_eq!(ev_global("g:F == g:G", &mut env), 1);
+        assert_eq!(ev_global("g:F is g:F", &mut env), 1);
+    }
+
+    #[test]
+    fn legacy_lambdas_accept_extra_arguments_and_do_not_bind_a_params() {
+        assert_eq!(ev("{a -> a}(1, 2)").to_number(), 1);
+        assert_eq!(ev("{a -> a:0}(5, 6)").to_number(), 1);
+        assert_eq!(ev("{a -> a:1}(5, 6)").to_number(), 6);
+        let mut env = Env::new();
+        let expr = crate::expr::parse_expression("{a -> a:a}(1)").unwrap();
+        assert_eq!(eval(&expr, &mut env, &mut NoHost).unwrap_err().code, "E121");
+    }
+
+    fn ev_global(src: &str, env: &mut Env) -> i64 {
+        let expr = crate::expr::parse_expression(src).unwrap();
+        eval(&expr, env, &mut NoHost).unwrap().to_number()
     }
 }

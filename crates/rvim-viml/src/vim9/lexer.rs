@@ -176,7 +176,12 @@ impl Lexer {
                 }
                 '&' if self.peek_at(1) != Some('&') => {
                     self.pos += 1;
-                    let name = self.scan_name();
+                    let mut name = self.scan_name();
+                    if matches!(name.as_str(), "l" | "g") && self.peek() == Some(':') {
+                        self.pos += 1;
+                        name.push(':');
+                        name.push_str(&self.scan_name());
+                    }
                     if name.is_empty() {
                         return Err(self.error("E15", "Missing option name after &"));
                     }

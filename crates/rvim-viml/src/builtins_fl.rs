@@ -27,8 +27,8 @@
 //! * `glob()`/`findfile()` understand `*`, `?`, `[...]`, `**`, `**N`, `~`,
 //!   `$VAR` and upward `;` searches, but not backtick expressions or
 //!   `'wildignore'`/`'suffixes'` filtering.
-//! * `js_decode()` maps `v:none` (empty JS array items) to `v:null` because
-//!   `Value` has no `v:none`.
+//! * `json_decode()`/`js_decode()` map `v:none` (an empty message and empty
+//!   JS array items) to `v:null` because `Value` has no `v:none`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -132,17 +132,14 @@ fn dispatch(name: &str, args: &[Value], env: &mut Env, host: &mut dyn Host) -> V
         "flatten" => {
             let list = list_arg(args, 0, "flatten()")?;
             let maxdepth = flatten_depth(args)?;
-            let mut items = list.borrow().clone();
-            flatten_values(&mut items, maxdepth, &mut Vec::new());
+            let items = flatten_snapshot(&list, maxdepth);
             *list.borrow_mut() = items;
             Ok(arg(args, 0))
         }
         "flattennew" => {
             let list = list_arg(args, 0, "flattennew()")?;
             let maxdepth = flatten_depth(args)?;
-            let mut items = list.borrow().clone();
-            flatten_values(&mut items, maxdepth, &mut Vec::new());
-            Ok(Value::list(items))
+            Ok(Value::list(flatten_snapshot(&list, maxdepth)))
         }
         "list2blob" => {
             let items = list_items(args, 0, "list2blob()")?;
@@ -607,6 +604,63 @@ fn clean_glob_result(path: &str) -> String {
     out
 }
 
+fn is_path_separator(c: char) -> bool {
+    c == '/' || (cfg!(windows) && c == '\\')
+}
+
+fn fold_case(c: char, ignore_case: bool) -> char {
+    if ignore_case {
+        c.to_uppercase().next().unwrap_or(c)
+    } else {
+        c
+    }
+}
+
+/// True when `rest` is only a trailing separator, which Vim's `pathcmp()`
+/// ignores when comparing path names.
+fn is_trailing_separator(rest: &[char], prefix_len: usize) -> bool {
+    rest.len() == 1 && is_path_separator(rest[0]) && prefix_len > 0
+}
+
+/// Compare two path names in the order used for `glob()`/`globpath()`
+/// results (reference: `pathcmp()` in filepath.c).  Path separators sort
+/// before other characters, and `'fileignorecase'` makes the comparison
+/// case-insensitive.
+fn path_cmp(a: &str, b: &str, ignore_case: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (mut i, mut j) = (0, 0);
+    loop {
+        let (c1, c2) = (a.get(i).copied(), b.get(j).copied());
+        let (Some(x), Some(y)) = (c1, c2) else {
+            return match (c1, c2) {
+                (None, None) => Ordering::Equal,
+                // One path ended: only a single trailing separator in the
+                // other path is ignored ("a/" and "a" are equal).
+                (None, Some(_)) if is_trailing_separator(&b[j..], i) => Ordering::Equal,
+                (Some(_), None) if is_trailing_separator(&a[i..], j) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                _ => unreachable!(),
+            };
+        };
+        let (x_sep, y_sep) = (is_path_separator(x), is_path_separator(y));
+        if !(x_sep && y_sep) && fold_case(x, ignore_case) != fold_case(y, ignore_case) {
+            if x_sep {
+                return Ordering::Less;
+            }
+            if y_sep {
+                return Ordering::Greater;
+            }
+            return fold_case(x, ignore_case).cmp(&fold_case(y, ignore_case));
+        }
+        i += 1;
+        j += 1;
+    }
+}
+
 /// True when a `**`-style component starts a directory-tree wildcard.
 fn starstar_limit(component: &str, strict: bool) -> VimResult<Option<usize>> {
     let Some(rest) = component.strip_prefix("**") else {
@@ -898,6 +952,7 @@ fn expand_pattern(
     dirs_only: bool,
     ignore_case: bool,
     strict_starstar: bool,
+    file_ignore_case: bool,
 ) -> VimResult<Vec<String>> {
     let expanded = normalize_separators(&expand_env(pattern));
     if expanded.is_empty() {
@@ -945,7 +1000,9 @@ fn expand_pattern(
         0,
         &mut matches,
     )?;
-    Ok(matches.into_iter().map(|m| clean_glob_result(&m)).collect())
+    let mut matches: Vec<String> = matches.into_iter().map(|m| clean_glob_result(&m)).collect();
+    matches.sort_by(|a, b| path_cmp(a, b, file_ignore_case));
+    Ok(matches)
 }
 
 fn host_ignore_case(host: &mut dyn Host) -> bool {
@@ -955,6 +1012,16 @@ fn host_ignore_case(host: &mut dyn Host) -> bool {
     host.option_get("wildignorecase")
         .map(|v| v.truthy())
         .unwrap_or(false)
+}
+
+/// `'fileignorecase'` controls the order of `glob()`/`globpath()` results
+/// (reference: `pstrcmp()` -> `pathcmp()` in filepath.c).  Hosts that do not
+/// expose the option get the platform default: on for MS-Windows, off
+/// elsewhere.
+fn host_file_ignore_case(host: &mut dyn Host) -> bool {
+    host.option_get("fileignorecase")
+        .map(|v| v.truthy())
+        .unwrap_or(cfg!(windows))
 }
 
 // --------------------------------------------------------------------- glob
@@ -971,7 +1038,8 @@ fn do_glob(args: &[Value], host: &mut dyn Host) -> ValueResult {
     let pattern = string_arg(args, 0)?;
     let as_list = bopt(args, 2);
     let ignore_case = host_ignore_case(host);
-    let matches = expand_pattern(&pattern, false, ignore_case, false)?;
+    let file_ignore_case = host_file_ignore_case(host);
+    let matches = expand_pattern(&pattern, false, ignore_case, false, file_ignore_case)?;
     Ok(glob_result(matches, as_list))
 }
 
@@ -1010,6 +1078,7 @@ fn do_globpath(args: &[Value], host: &mut dyn Host) -> ValueResult {
     let expr = string_arg(args, 1)?;
     let as_list = bopt(args, 3);
     let ignore_case = host_ignore_case(host);
+    let file_ignore_case = host_file_ignore_case(host);
     let mut matches = Vec::new();
     for dir in split_path_list(&path) {
         let pattern = if dir.is_empty() {
@@ -1017,7 +1086,13 @@ fn do_globpath(args: &[Value], host: &mut dyn Host) -> ValueResult {
         } else {
             join_path(&dir, &expr)
         };
-        matches.extend(expand_pattern(&pattern, false, ignore_case, false)?);
+        matches.extend(expand_pattern(
+            &pattern,
+            false,
+            ignore_case,
+            false,
+            file_ignore_case,
+        )?);
     }
     Ok(glob_result(matches, as_list))
 }
@@ -1155,11 +1230,15 @@ fn find_in_upward(start: &str, file: &str, want_dir: bool, stopdirs: &[String]) 
 }
 
 /// Directory candidates for one `'path'` entry.
-fn path_entry_dirs(entry: &str, ignore_case: bool) -> VimResult<Vec<String>> {
+fn path_entry_dirs(
+    entry: &str,
+    ignore_case: bool,
+    file_ignore_case: bool,
+) -> VimResult<Vec<String>> {
     if entry.is_empty() {
         return Ok(vec![".".to_string()]);
     }
-    let mut dirs = expand_pattern(entry, true, ignore_case, true)?;
+    let mut dirs = expand_pattern(entry, true, ignore_case, true, file_ignore_case)?;
     if dirs.is_empty() {
         // Upward search from a not-yet-expanded literal directory still works
         // when the directory exists (checked by expand_pattern).
@@ -1195,6 +1274,7 @@ fn find_file(
         return Ok(Value::String(String::new()));
     }
     let ignore_case = host_ignore_case(host);
+    let file_ignore_case = host_file_ignore_case(host);
     let explicit_path = args.len() > 1 && !string_arg(args, 1)?.is_empty();
     let path_spec = if explicit_path {
         string_arg(args, 1)?
@@ -1222,12 +1302,12 @@ fn find_file(
                 let start = parts.next().unwrap_or_default();
                 let stopdirs: Vec<String> = parts.map(str::to_string).collect();
                 let start = if start.is_empty() { "." } else { start };
-                let dirs = path_entry_dirs(start, ignore_case)?;
+                let dirs = path_entry_dirs(start, ignore_case, file_ignore_case)?;
                 for dir in dirs {
                     matches.extend(find_in_upward(&dir, &file, want_dir, &stopdirs));
                 }
             } else {
-                for dir in path_entry_dirs(&entry, ignore_case)? {
+                for dir in path_entry_dirs(&entry, ignore_case, file_ignore_case)? {
                     let candidate = clean_glob_result(&join_path(&dir, &file));
                     if path_matches(&candidate, want_dir) {
                         matches.push(candidate);
@@ -1292,6 +1372,17 @@ fn flatten_values(items: &mut Vec<Value>, maxdepth: i64, stack: &mut Vec<usize>)
         out.push(item);
     }
     *items = out;
+}
+
+/// Snapshot `list` and flatten it with `list` itself already on the cycle
+/// stack.  Seeding the root prevents a self-reference from the root from
+/// being expanded one level too deep: the root is the cycle, so it stays as
+/// an element instead of being unfolded once.
+fn flatten_snapshot(list: &Rc<std::cell::RefCell<Vec<Value>>>, maxdepth: i64) -> Vec<Value> {
+    let mut items = list.borrow().clone();
+    let mut stack = vec![Rc::as_ptr(list) as usize];
+    flatten_values(&mut items, maxdepth, &mut stack);
+    items
 }
 
 // ---------------------------------------------------------- funcref()/misc
@@ -1606,7 +1697,9 @@ fn json_decode_value(text: &str, js: bool) -> ValueResult {
     let mut parser = JsonParser::new(text, js);
     parser.skip_ws();
     if parser.eof() {
-        // An empty message decodes to v:none in Vim; `Value` uses v:null.
+        // An empty (or whitespace-only) message decodes to v:none in Vim.
+        // `Value` has no v:none variant, so it is represented by v:null here
+        // (the same stand-in `js_decode()` uses for empty JS array items).
         return Ok(Value::Null);
     }
     let value = parser.parse_value()?;
@@ -1662,8 +1755,14 @@ impl JsonParser {
         }
     }
 
+    /// Vim's E491: report the text at `pos` where decoding failed.
+    fn invalid_at<T>(&self, pos: usize) -> VimResult<T> {
+        let rest: String = self.chars[pos.min(self.chars.len())..].iter().collect();
+        Err(err("E491", format!("JSON decode error at '{rest}'")))
+    }
+
     fn invalid<T>(&self) -> VimResult<T> {
-        Err(err("E474", "Invalid argument"))
+        self.invalid_at(self.pos)
     }
 
     fn parse_value(&mut self) -> VimResult<Value> {
@@ -1773,11 +1872,12 @@ impl JsonParser {
     }
 
     fn parse_string(&mut self, quote: char) -> VimResult<String> {
+        let start = self.pos;
         self.pos += 1; // opening quote
         let mut out = String::new();
         loop {
             let Some(c) = self.peek() else {
-                return self.invalid();
+                return self.invalid_at(start);
             };
             if c == quote {
                 self.pos += 1;
@@ -1790,7 +1890,7 @@ impl JsonParser {
             }
             self.pos += 1;
             let Some(escaped) = self.peek() else {
-                return self.invalid();
+                return self.invalid_at(start);
             };
             match escaped {
                 '"' => {
@@ -1967,6 +2067,16 @@ mod tests {
     impl crate::env::Host for RegHost {
         fn host_register(&mut self, _name: char) -> Option<ValueResult> {
             Some(Ok(Value::String("line1\nline2\n".to_string())))
+        }
+    }
+
+    /// Host exposing `'fileignorecase'`, used by the glob sorting tests.
+    struct FileIgnoreHost {
+        file_ignorecase: bool,
+    }
+    impl crate::env::Host for FileIgnoreHost {
+        fn option_get(&mut self, name: &str) -> Option<Value> {
+            (name == "fileignorecase").then_some(Value::Number(i64::from(self.file_ignorecase)))
         }
     }
 
@@ -2279,6 +2389,35 @@ mod tests {
     }
 
     #[test]
+    fn flatten_self_referencing_root_stays_one_level() {
+        let root = Value::list(vec![num(1)]);
+        let Value::List(root_rc) = &root else {
+            panic!("expected list");
+        };
+        root_rc.borrow_mut().push(root.clone());
+
+        // The root is already on the cycle stack, so its self-reference stays
+        // an item instead of being expanded one level too deep.
+        let flattened = callf("flattennew", std::slice::from_ref(&root)).unwrap();
+        let items = list_of(&flattened);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], num(1));
+        assert!(matches!(&items[1], Value::List(l) if Rc::ptr_eq(l, root_rc)));
+        // flattennew() works on a copy and leaves its argument alone.
+        assert_eq!(root_rc.borrow().len(), 2);
+
+        let flattened = callf("flatten", std::slice::from_ref(&root)).unwrap();
+        let Value::List(flat_rc) = &flattened else {
+            panic!("expected list");
+        };
+        assert!(Rc::ptr_eq(flat_rc, root_rc));
+        let items = flat_rc.borrow();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], num(1));
+        assert!(matches!(&items[1], Value::List(l) if Rc::ptr_eq(l, root_rc)));
+    }
+
+    #[test]
     fn list2blob_test() {
         let blob = callf("list2blob", &[Value::list(vec![num(65), num(66)])]).unwrap();
         let Value::Blob(bytes) = &blob else {
@@ -2459,6 +2598,108 @@ mod tests {
     }
 
     #[test]
+    fn path_cmp_test() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+
+        // With 'fileignorecase' (the Windows default) ASCII case is folded.
+        assert_eq!(path_cmp("a.txt", "B.txt", true), Less);
+        assert_eq!(path_cmp("a.txt", "B.txt", false), Greater);
+        assert_eq!(path_cmp("Makefile", "makefile", true), Equal);
+        // Path separators sort before other characters and a trailing
+        // separator is ignored, like Vim's pathcmp().
+        assert_eq!(path_cmp("a/b.txt", "a.txt", true), Less);
+        assert_eq!(path_cmp("a", "a/b", true), Less);
+        assert_eq!(path_cmp("a/", "a", true), Equal);
+    }
+
+    #[test]
+    fn glob_sorting_honours_fileignorecase() {
+        let dir = temp_tree("glob_sort");
+        let base = as_posix(&dir);
+        for name in ["a.txt", "B.txt", "c.txt", "D.txt"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::write(dir.join("a").join("z.txt"), b"x").unwrap();
+
+        let simple = format!("{base}/*.txt");
+        let recursive = format!("{base}/**/*.txt");
+        let expected_icase = vec![
+            s(&format!("{base}/a.txt")),
+            s(&format!("{base}/B.txt")),
+            s(&format!("{base}/c.txt")),
+            s(&format!("{base}/D.txt")),
+        ];
+        let expected_cased = vec![
+            s(&format!("{base}/B.txt")),
+            s(&format!("{base}/D.txt")),
+            s(&format!("{base}/a.txt")),
+            s(&format!("{base}/c.txt")),
+        ];
+        let glob_with = |name: &str, args: &[Value], file_ignorecase: bool| {
+            let mut env = Env::new();
+            let mut host = FileIgnoreHost { file_ignorecase };
+            call(name, args, &mut env, &mut host)
+                .expect("function is in FUNCS")
+                .unwrap()
+        };
+
+        // 'fileignorecase' controls the sort order (reference: pathcmp()).
+        assert_eq!(
+            list_of(&glob_with("glob", &[s(&simple), num(0), num(1)], true)),
+            expected_icase
+        );
+        assert_eq!(
+            list_of(&glob_with("glob", &[s(&simple), num(0), num(1)], false)),
+            expected_cased
+        );
+        assert_eq!(
+            list_of(&glob_with(
+                "globpath",
+                &[s(&base), s("*.txt"), num(0), num(1)],
+                true
+            )),
+            expected_icase
+        );
+        assert_eq!(
+            list_of(&glob_with(
+                "globpath",
+                &[s(&base), s("*.txt"), num(0), num(1)],
+                false
+            )),
+            expected_cased
+        );
+
+        // Recursive "**" results are sorted as full paths, so the nested
+        // match sorts before "a.txt", as Vim's pathcmp() does.
+        let nested = vec![
+            s(&format!("{base}/a/z.txt")),
+            s(&format!("{base}/a.txt")),
+            s(&format!("{base}/B.txt")),
+            s(&format!("{base}/c.txt")),
+            s(&format!("{base}/D.txt")),
+        ];
+        assert_eq!(
+            list_of(&glob_with("glob", &[s(&recursive), num(0), num(1)], true)),
+            nested
+        );
+
+        // Without a host-supplied option the platform default applies:
+        // case-insensitive on MS-Windows, case-sensitive elsewhere.
+        let default_expected = if cfg!(windows) {
+            expected_icase
+        } else {
+            expected_cased
+        };
+        assert_eq!(
+            list_of(&callf("glob", &[s(&simple), num(0), num(1)]).unwrap()),
+            default_expected
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn globpath_test() {
         let dir = temp_tree("globpath");
         let base = as_posix(&dir);
@@ -2544,8 +2785,26 @@ mod tests {
             Value::list(vec![])
         );
         assert_eq!(callf("json_decode", &[s("123")]).unwrap(), num(123));
-        assert!(callf("json_decode", &[s("not json")]).is_err());
-        assert!(callf("json_decode", &[s("{} x")]).is_err());
+        // Malformed JSON is E491 (reference: json_decode_all() in json.c).
+        let bad = callf("json_decode", &[s("bad")]).unwrap_err();
+        assert_eq!(bad.code, "E491");
+        assert!(bad.message.contains("JSON decode error at 'bad'"));
+        assert_eq!(
+            callf("json_decode", &[s("not json")]).unwrap_err().code,
+            "E491"
+        );
+        assert_eq!(
+            callf("json_decode", &[s("\"unterminated")])
+                .unwrap_err()
+                .code,
+            "E491"
+        );
+        // Trailing characters after a valid value are E488.
+        assert_eq!(callf("json_decode", &[s("{} x")]).unwrap_err().code, "E488");
+        // An empty message decodes to v:none in Vim.  `Value` has no v:none,
+        // so it is represented by v:null here.
+        assert_eq!(callf("json_decode", &[s("")]).unwrap(), Value::Null);
+        assert_eq!(callf("json_decode", &[s(" \t\n")]).unwrap(), Value::Null);
         // Duplicate keys are an error.
         assert_eq!(
             callf("json_decode", &[s("{\"a\":1,\"a\":2}")])
@@ -2578,6 +2837,9 @@ mod tests {
             callf("js_decode", &[s("[1,2]")]).unwrap(),
             Value::list(vec![num(1), num(2)])
         );
+        // Bad JS is also E491; an empty message maps v:none to v:null.
+        assert_eq!(callf("js_decode", &[s("bad")]).unwrap_err().code, "E491");
+        assert_eq!(callf("js_decode", &[s("")]).unwrap(), Value::Null);
     }
 
     #[test]

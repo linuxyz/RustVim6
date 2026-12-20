@@ -173,6 +173,31 @@ fn integer_comparison_does_not_subtract_and_overflow() {
 }
 
 #[test]
+fn cyclic_containers_compare_without_overflowing_the_stack() {
+    let list = Value::list(Vec::new());
+    if let Value::List(items) = &list {
+        items.borrow_mut().push(list.clone());
+    }
+    assert!(strict_equal(&list, &list));
+    assert!(equal_with(&list, &list, true));
+
+    let dict = Value::dict(VimDict::new());
+    if let Value::Dict(entries) = &dict {
+        entries.borrow_mut().insert("self", dict.clone());
+    }
+    assert!(strict_equal(&dict, &dict));
+    assert!(equal_with(&dict, &dict, true));
+
+    // Two distinct cycles are compared only to the recursion bound and do not
+    // recurse until the process aborts.
+    let other = Value::list(Vec::new());
+    if let Value::List(items) = &other {
+        items.borrow_mut().push(other.clone());
+    }
+    assert!(strict_equal(&list, &other));
+}
+
+#[test]
 fn finally_return_overrides_a_pending_runtime_error() {
     let (env, result) = run(r#"vim9script
 def F(): number
